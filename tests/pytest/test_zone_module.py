@@ -13,7 +13,8 @@ import adns.zone  # noqa: E402
 def test_zone_module_exposes_moved_symbols():
     for name in ("RRtype", "AUTH_IN_PARENT_RRTYPES", "hashalg", "nsec3hash",
                  "predecessor_label_good", "predecessor_label_ideal",
-                 "predecessor_name", "successor_name", "rrset_from_rdataset",
+                 "predecessor_name", "successor_name", "immediate_successor",
+                 "rrset_from_rdataset", "MAX_NAME_OCTETS",
                  "make_nsec_rrset", "make_nsec3_rrset",
                  "make_nsec3_rrset_minimal", "Zone", "ZoneDict",
                  "HashableRRset", "zone_from_file", "MAX_LABEL_OCTETS",

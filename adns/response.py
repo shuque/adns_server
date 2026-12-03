@@ -33,9 +33,11 @@ import dns.rdatatype
 from adns.constants import RRtype, AUTH_IN_PARENT_RRTYPES, EdnsFlag, EDECode
 from adns.zone import (
     HashableRRset,
+    immediate_successor,
     make_nsec_rrset,
     make_nsec3_rrset_minimal,
     rrset_from_rdataset,
+    successor_name,
 )
 from adns.crypto import sign_rrset
 from adns.log import log_message
@@ -186,7 +188,7 @@ class DenialMixin:
             self.response.set_rcode(dns.rcode.NXDOMAIN)
 
         rrtypes = [dns.rdatatype.RRSIG, dns.rdatatype.NSEC, RRtype.NXNAME]
-        nextname = dns.name.Name((b'\x00',) + self.qname.labels)
+        nextname = immediate_successor(self.qname, zobj.origin)
         nsec_rrset = make_nsec_rrset(self.qname, nextname, rrtypes, zobj.soa_min_ttl)
         self.add_rrset(zobj, self.response.authority, nsec_rrset)
 
@@ -342,10 +344,10 @@ class DenialMixin:
         """
 
         if wildcard:
-            nextname = dns.name.Name((b'\x00',) + self.qname.labels)
+            nextname = immediate_successor(self.qname, zobj.origin)
             owner = self.qname
         else:
-            nextname = dns.name.Name((b'\x00',) + sname.labels)
+            nextname = immediate_successor(sname, zobj.origin)
             owner = sname
         node = zobj.find_node(sname)
         rrtypes = [x.rdtype for x in node.rdatasets] + \
@@ -452,10 +454,9 @@ class DenialMixin:
                 [dns.rdatatype.RRSIG, dns.rdatatype.NSEC]
             if sname != zobj.origin and \
                     (dns.rdatatype.NS in rrtypes or RRtype.DELEG in rrtypes):
-                nextname = dns.name.Name(
-                    (sname.labels[0] + b'\x00',) + sname.labels[1:])
+                nextname = successor_name(sname, zobj.origin)
             else:
-                nextname = dns.name.Name((b'\x00',) + sname.labels)
+                nextname = immediate_successor(sname, zobj.origin)
             nsec_rrset = make_nsec_rrset(sname, nextname, rrtypes, zobj.soa_min_ttl)
             self.add_rrset(zobj, self.response.authority, nsec_rrset)
         else:

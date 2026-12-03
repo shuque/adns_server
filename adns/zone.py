@@ -162,29 +162,23 @@ class Zone(dns.zone.Zone):
         if candidate <= floor:
             # Synthetic predecessor would span or hit a real name; snap to the
             # successor of the real floor (floor < \000.floor < name).
-            return successor_name(floor)
+            return successor_name(floor, self.origin)
         return candidate
 
     def covering_successor(self, name):
         """
-        Return the successor of `name` for RFC 4470 covering NSECs, guarding
-        the (pathological) case where the literal successor already exists in
-        the zone. The literal successor is whatever successor_name() computes --
+        Return the next name for an RFC 4470 covering NSEC around the
+        nonexistent `name`: its subtree successor, successor_name(). This is
         normally `name` with a 0x00 octet appended to its leftmost label
-        (name\\000), a same-parent sibling. Such synthetic owners are
-        effectively nonexistent in real zones, so this is a cheap existence
-        check with a defensive fallback rather than an iterative search: if the
-        literal successor already exists, fall back to the predecessor of the
-        next real name above it, which still sits strictly above `name`.
+        (name\\000), a same-parent sibling.
+
+        It is deliberately not checked for existence. An NSEC denies only the
+        names strictly between its owner and next name, so the next name may
+        exist. And nothing can lie between `name` (which has no descendants,
+        since it doesn't exist) and its successor, so replacing an existing
+        successor with any later name would deny that name.
         """
-        successor = successor_name(name)
-        if self.nodes.get(successor) is None:
-            return successor
-        index = self.nodes.bisect_right(successor)
-        if index < len(self.nodes):
-            ceiling = self.nodes.peekitem(index)[0]
-            return predecessor_name(ceiling)
-        return successor                           # nothing above; use it anyway
+        return successor_name(name, self.origin)
 
     def nsec3_hash(self, name):
         """Return NSEC3 hash of name"""
@@ -436,83 +430,155 @@ def make_nsec3_rrset_minimal(params, zone, owner, rrtypes, ttl,  # pylint: disab
 
 
 MAX_LABEL_OCTETS = 63
+MAX_NAME_OCTETS = 255
 PREDECESSOR_SENTINEL = 0x7e            # '~': sorts above LDH, '_', '*', digits
 
 
-def predecessor_label_good(label):
+def _decrement_label(label):
     """
-    Good-enough RFC 4470 predecessor of a label: decrement the last octet and
-    append a single sentinel octet ('~', 0x7e). '~' sorts canonically above
-    every octet used in conventional labels (letters, digits, '-', '_', '*'),
-    so the resulting synthetic name excludes all normal host names while
-    printing cleanly (e.g. "fon~" rather than "fon\\255"). If the last octet is
-    already 0x00 there is no smaller value, so the label is dropped entirely
-    (the predecessor is the parent name).
+    Return `label` (already lowercased) with its last octet decremented, or
+    the label minus its last octet if that octet is 0x00 (possibly empty).
+    Per RFC 4471 section 4.2, 0x5b ('[') decrements to 0x40 ('@'), skipping
+    the uppercase letters, which canonical ordering treats as lowercase.
     """
     ordinal = label[-1]
     if ordinal == 0:
         return label[:-1]
-    return label[:-1] + bytes([ordinal - 1, PREDECESSOR_SENTINEL])
+    ordinal = 0x40 if ordinal == 0x5b else ordinal - 1
+    return label[:-1] + bytes([ordinal])
 
 
-def predecessor_label_ideal(label):
+def _pad_room(label, name):
+    """Octets that can be appended to `label`, the first label of `name`."""
+    return min(MAX_LABEL_OCTETS - len(label),
+               MAX_NAME_OCTETS - len(name.to_wire()))
+
+
+def predecessor_label_good(label, room=1):
     """
-    Ideal (tightest) RFC 4470 predecessor of a label: decrement the last octet
-    and pad with 0xff octets out to the 63-octet maximum. This yields the
-    smallest possible covering interval but produces long, ugly owner names and
-    larger packets, so it is opt-in (see the nsec_ideal_predecessor preference).
+    Good-enough RFC 4470 predecessor of a (lowercased) label: decrement the
+    last octet and append a single sentinel octet ('~', 0x7e). '~' sorts
+    canonically above every octet used in conventional labels (letters,
+    digits, '-', '_', '*'), so the resulting synthetic name excludes all
+    normal host names while printing cleanly (e.g. "fon~" rather than
+    "fon\\255"). If the last octet is already 0x00 there is no smaller value,
+    so the octet is dropped (an empty result means the predecessor is the
+    parent name). `room` is how many octets the label and name can still
+    grow by; with no room the sentinel is omitted (63-octet labels and
+    255-octet names).
     """
-    ordinal = label[-1]
-    if ordinal == 0:
-        return label[:-1]
-    return label[:-1] + bytes([ordinal - 1]) + \
-        b'\xff' * (MAX_LABEL_OCTETS - len(label))
+    newlabel = _decrement_label(label)
+    if len(newlabel) < len(label) or room < 1:
+        return newlabel
+    return newlabel + bytes([PREDECESSOR_SENTINEL])
+
+
+def predecessor_label_ideal(label, room=MAX_LABEL_OCTETS):
+    """
+    Ideal (tightest) RFC 4470 predecessor of a (lowercased) label: decrement
+    the last octet and pad with 0xff octets as far as the 63-octet label
+    limit and the 255-octet name limit (`room`) allow. This yields the
+    smallest possible covering interval but produces long, ugly owner names
+    and larger packets, so it is opt-in (see the nsec_ideal_predecessor
+    preference).
+    """
+    newlabel = _decrement_label(label)
+    if len(newlabel) < len(label):
+        return newlabel
+    return newlabel + b'\xff' * max(0, min(room, MAX_LABEL_OCTETS - len(label)))
 
 
 def predecessor_name(name, ideal=False):
     """
     Return the (syntactic) predecessor of a domain name for RFC 4470 minimally
-    covering NSEC records. Only the first (leftmost) label is altered. This is
-    a pure name computation; collision with real zone names is resolved
-    separately by Zone.covering_predecessor().
+    covering NSEC records. The name is lowercased first (canonical ordering
+    treats uppercase as lowercase, RFC 4034 section 6.1), then only the first
+    (leftmost) label is altered, never growing the name beyond the 63-octet
+    label or 255-octet name limits. This is a pure name computation; collision
+    with real zone names is resolved separately by Zone.covering_predecessor().
     """
+    name = name.canonicalize()
     fn = predecessor_label_ideal if ideal else predecessor_label_good
     labels = name.labels
-    newlabel = fn(labels[0])
+    newlabel = fn(labels[0], _pad_room(labels[0], name))
     if not newlabel:
         return dns.name.Name(labels[1:])
     return dns.name.Name((newlabel,) + labels[1:])
 
 
-def successor_name(name):
+def successor_name(name, origin=None):
     """
-    Return the immediate successor of a domain name: the smallest name strictly
-    greater than it that shares the same parent, formed by appending a 0x00
-    octet to the leftmost label (RFC 4470/4471 "successor").
+    Return the subtree successor of a domain name: the first name in canonical
+    order that follows `name` and all of its descendants. This is the RFC 9824
+    section 3.4 Next Domain Name procedure, as corrected by the erratum for
+    63-octet labels and 255-octet names (adapted from RFC 4471). After
+    lowercasing the name:
 
-    We must NOT prepend a 0x00 *label* (\\000.name) here: that makes `name` a
-    proper suffix of the successor. Since the covering NSEC's next name is
-    proven to exist, so is its ancestor `name` -- so the NSEC inadvertently
-    proves `name` exists (as an empty non-terminal) even as it denies it. A
-    strict validator reconstructing the closest encloser from the NSEC then
-    concludes the closest encloser is `name` itself and demands a wildcard NSEC
-    at *.name rather than *.<real-closest-encloser> -- yielding SERVFAIL /
-    "Missing NSEC record". (Closest encloser is defined in RFC 4592 3.3.1; for
-    plain NSEC there is no explicit derivation algorithm in the specs, so the
+      1. If the first label is shorter than 63 octets and the name is shorter
+         than 255 octets, append a 0x00 octet to the first label.
+      2. Otherwise, increment the last octet of the first label that is below
+         0xff and drop the octets after it (0x40 '@' becomes 0x5b '[',
+         skipping the uppercase letters).
+      3. Otherwise (the label is all 0xff), remove the first label. If that
+         leaves `origin` (the zone apex), return it -- the NSEC chain wraps
+         around; otherwise repeat on the shorter name.
+
+    The result is never checked for existence: an NSEC denies only the names
+    strictly between its owner and next name, and nothing can lie between
+    `name`'s subtree and its subtree successor. Skipping past an existing
+    successor would instead deny it.
+
+    Uses: the Next Domain Name of unsigned-referral NSECs (RFC 9824 section
+    3.4, also used for classic white-lie zones), the 254/255-octet fallback
+    of immediate_successor(), and the next name of RFC 4470 covering NSECs.
+
+    For covering NSECs, steps 1 and 2 keep the label count, so the successor
+    stays a sibling of `name`. We must NOT prepend a 0x00 *label*
+    (\\000.name) there: that makes `name` a proper suffix of the successor.
+    Since the covering NSEC's next name is proven to exist, so is its
+    ancestor `name` -- so the NSEC inadvertently proves `name` exists (as an
+    empty non-terminal) even as it denies it. A strict validator
+    reconstructing the closest encloser from the NSEC then concludes the
+    closest encloser is `name` itself and demands a wildcard NSEC at *.name
+    rather than *.<real-closest-encloser> -- yielding SERVFAIL / "Missing
+    NSEC record". (Closest encloser is defined in RFC 4592 3.3.1; for plain
+    NSEC there is no explicit derivation algorithm in the specs, so the
     behavior is that of deployed validators -- confirmed in unbound's
     val_nsec.c, whose nsec_closest_encloser() takes the longest common suffix
-    of the qname with the NSEC owner and next names, so a next name of which the
-    qname is a suffix yields closest-encloser = qname. See RFC 7129 for a
-    tutorial treatment.) Appending an octet keeps the label count identical, so
-    the successor stays a sibling and the closest-encloser derivation is
-    unaffected.
-
-    In the (pathological) case of a 63-octet leftmost label there is no room to
-    append; fall back to prepending a 0x00 label, which is still a valid strict
-    successor (only the closest-encloser subtlety above is at stake, and a
-    63-octet synthetic label cannot occur from predecessor/wildcard synthesis).
+    of the qname with the NSEC owner and next names, so a next name of which
+    the qname is a suffix yields closest-encloser = qname. See RFC 7129 for a
+    tutorial treatment.) Step 3 yields an ancestor of `name`, which only
+    shortens the shared suffix; see Design.md for that corner case.
     """
-    first = name.labels[0]
-    if len(first) < MAX_LABEL_OCTETS:
-        return dns.name.Name((first + b'\x00',) + name.labels[1:])
-    return dns.name.Name((b'\x00',) + name.labels)
+    labels = name.canonicalize().labels
+    while True:
+        first = labels[0]
+        current = dns.name.Name(labels)
+        if len(first) < MAX_LABEL_OCTETS and \
+                len(current.to_wire()) < MAX_NAME_OCTETS:
+            return dns.name.Name((first + b'\x00',) + labels[1:])
+        for i in range(len(first) - 1, -1, -1):
+            if first[i] < 0xff:
+                octet = 0x5b if first[i] == 0x40 else first[i] + 1
+                return dns.name.Name((first[:i] + bytes([octet]),) + labels[1:])
+        labels = labels[1:]
+        parent = dns.name.Name(labels)
+        if (origin is not None and parent == origin) or len(labels) == 1:
+            return parent
+
+
+def immediate_successor(name, origin=None):
+    """
+    Return the immediate successor of a domain name: the smallest name that
+    sorts after it (RFC 9824 section 3.1, as corrected by the erratum). This
+    is `name` with a leading label of a single 0x00 octet (\\000.name), unless
+    the name is 254 or 255 octets long in wire format, where that would
+    exceed the 255-octet limit. Such a name cannot have descendants, so its
+    subtree successor (successor_name) is then the immediate successor.
+
+    Used for NSEC records whose span must cover nothing: Compact Denial
+    NXDOMAIN NSECs and NODATA (matching) NSECs.
+    """
+    if len(name.to_wire()) <= MAX_NAME_OCTETS - 2:
+        return dns.name.Name((b'\x00',) + name.labels)
+    return successor_name(name, origin)

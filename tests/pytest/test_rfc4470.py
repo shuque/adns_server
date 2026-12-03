@@ -273,12 +273,18 @@ def test_successor_name_preserves_closest_encloser():
     assert qname < successor
 
 
-def test_successor_name_long_label_fallback():
-    """A 63-octet leftmost label has no room to append; fall back to prepend."""
+def test_successor_name_long_label():
+    """
+    A 63-octet leftmost label has no room to append; increment its last octet
+    instead (RFC 9824 erratum). The successor stays a same-parent sibling, so
+    the closest-encloser derivation is unharmed (a prepended \\000 label would
+    have broken it).
+    """
     long_label = b"a" * adns.MAX_LABEL_OCTETS
     name = dns.name.Name((long_label, b"walt", b"huque", b"com", b""))
     successor = adns.successor_name(name)
-    assert successor == dns.name.Name((b"\x00",) + name.labels)
+    assert successor == dns.name.Name((b"a" * 62 + b"b",) + name.labels[1:])
+    assert successor.parent() == name.parent()
     assert name < successor
 
 
@@ -330,15 +336,17 @@ def test_covering_successor_normal():
     assert zone.covering_successor(name) == adns.successor_name(name)
 
 
-def test_covering_successor_collision_guard():
+def test_covering_successor_existing_successor():
     """
-    Pathological guard: if the literal successor (name\\000) already exists,
-    fall back to a name derived from the next real owner above it, still > name.
+    If the literal successor (name\\000) already exists, it is still the next
+    name. The NSEC denies only names strictly between owner and next, and
+    nothing lies between x and x\\000 (x has no descendants), so any later
+    next name would wrongly deny x\\000.
     """
-    zone = _zone(["x IN A 192.0.2.1",
-                  "x\\000 IN A 192.0.2.2",
+    zone = _zone(["x\\000 IN A 192.0.2.2",
                   "z IN A 192.0.2.3"])
     name = _n("x.whitelies.test.")
+    existing = _n("x\\000.whitelies.test.")
     successor = zone.covering_successor(name)
-    assert successor != adns.successor_name(name)
-    assert successor > name
+    assert successor == existing
+    assert not name < existing < successor

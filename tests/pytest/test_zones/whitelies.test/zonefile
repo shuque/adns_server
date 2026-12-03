@@ -42,3 +42,13 @@ host.deep.ent	IN	A	192.0.2.30
 ;; the query name that would drop the DELEG bit.
 ;;
 degonly		IN	TYPE61440 \# 26 00000a636f6e66696731323334076578616d706c6503636f6d00
+;;
+;; Length limits (RFC 9824 erratum, issue #6). x{63} is a 63-octet delegation
+;; (referral NSEC next name x{62}y). The long.whitelies.test subtree holds a
+;; 255-octet name, e{41}.b{63}.c{63}.d{63}.long, so a NODATA answer for it and
+;; NXDOMAIN answers for its 255-octet siblings (closest encloser
+;; b{63}.c{63}.d{63}.long) need predecessors and successors that don't grow
+;; the name.
+;;
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx	IN	NS	ns.example.
+eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.long	IN	A	192.0.2.60

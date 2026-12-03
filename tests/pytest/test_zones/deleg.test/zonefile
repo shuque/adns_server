@@ -65,3 +65,16 @@ sub5		IN	TYPE61440 \# 26 00000a636f6e66696731323334076578616d706c6503636f6d00
 ;;
 ;; sub7: NS only, no DELEG, no DS  (legacy insecure delegation)
 sub7		IN	NS	a.ns.example.
+;;
+;; Length-limit delegations (RFC 9824 section 3.4 erratum, issue #6). Their
+;; 63-octet labels have no room for a 0x00 octet, so the referral NSEC's next
+;; name increments the last octet instead: x{63} -> x{62}y, and x{62}z ->
+;; x{62}{ (lowercase before incrementing, so a query for x{62}Z gives the same).
+;;
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx	IN	NS	a.ns.example.
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxz	IN	NS	a.ns.example.
+;;
+;; Wildcard below a 209-octet name, so a query for a 254/255-octet name under
+;; it gets a wildcard NODATA NSEC whose next name can't be \000.qname.
+;;
+*.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.long	IN	A	192.0.2.50
