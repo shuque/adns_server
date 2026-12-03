@@ -25,7 +25,7 @@ several methods of denial of existence:
   zone contents are exposed and the zone cannot be walked. This is the default
   for an online-signed NSEC zone (i.e. Compact Denial not enabled, and no
   NSEC3PARAM record in the zone). An 'nsec_ideal_predecessor' preference selects
-  the ideal (63-octet) predecessor form; the default is a shorter,
+  the ideal (0xff-padded) predecessor form; the default is a shorter,
   human-readable sentinel form.
 * Traditional
   [NSEC3 White Lies](https://www.rfc-editor.org/rfc/rfc7129.html#appendix-B)

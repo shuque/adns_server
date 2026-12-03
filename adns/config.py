@@ -53,7 +53,7 @@ class Preferences:                            # pylint: disable=too-many-instanc
     max_workers: int = MAX_WORKERS         # Cap on concurrent worker threads
     nsid: Optional[bytes] = None           # NSID option string
     minimal_any: bool = False              # Minimal ANY (RFC 8482)
-    nsec_ideal_predecessor: bool = False   # RFC 4470 ideal (63-octet) predecessor
+    nsec_ideal_predecessor: bool = False   # RFC 4470 ideal (0xff-padded) predecessor
     cache_stats: bool = False              # Print online sig cache statistics
 
 

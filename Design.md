@@ -327,8 +327,7 @@ NSECs (one covering the queried name, one covering the relevant wildcard) with
 owner/next names built around the *next-closer* name rather than the full qname;
 the `successor_name` / `covering_predecessor` / `covering_successor` helpers
 (`adns/zone.py`) implement the interval endpoints and collision-avoidance
-rules, documented at length in their docstrings and in the `rfc4470-white-lies`
-design note. The NSEC3 form is arguably more involved: it assembles the full
+rules, described in §5.3. The NSEC3 form is arguably more involved: it assembles the full
 closest-encloser proof from three minimal NSEC3 records — closest-encloser
 match, next-closer cover, and wildcard cover — each over hashed owner names.
 
@@ -336,22 +335,188 @@ match, next-closer cover, and wildcard cover — each over hashed owner names.
 NODATA response that contains a single NXNAME-bearing "black lie" NSEC/NSEC3 at
 the queried name, and sets NXDOMAIN in the RCODE only when the client signaled
 Compact-Answers-OK.
+Its NSEC next names follow RFC 9824 exactly, as corrected by the erratum for
+63-octet labels and 254/255-octet names: `immediate_successor()` implements
+§3.1 (`\000.qname`, falling back to the §3.4 procedure at 254/255 octets) and
+`successor_name()` implements §3.4 (the subtree successor used in
+unsigned-referral NSECs). Their docstrings spell out the steps. White-lie and
+Compact Denial zones share these for NODATA and referral NSECs.
 The DELEG-occlusion path deliberately does **not** downgrade to a black lie even
 in Compact-Denial zones — see DELEG.md for that rationale (keeping the DELEG bit
 visible for downgrade detection).
 
-### 5.3 DELEG signing (online)
+### 5.3 Online NSEC white lies (RFC 4470)
+
+This is the default denial style for an online-signed NSEC zone (no
+`compact_denial`, no NSEC3PARAM). RFC 4470 §3 leaves the functions that
+produce the covering NSEC's owner and next name (its "epsilon functions") to
+the implementation. They "need not be perfect or consistent", but the NSEC
+must not cover any existing name, and should cover as few names as possible.
+adns_server doesn't use the exact predecessor (RFC 4471), because that is a
+maximum-length name, built from labels of 0xFF octets, that is costly to
+compute and send. It uses shorter *approximate* owners instead. They give a
+slightly wider span than the minimum, but one that still denies only
+nonexistent names. This section describes how the endpoints are built and how
+the corner cases behave.
+
+Notation: `x{n}` is a label of *n* `x` octets; `\ddd` is an octet in decimal;
+names are relative to the zone apex `@`.
+
+#### 5.3.1 What an NXDOMAIN response contains
+
+`nxdomain_nsec_online(zobj, sname)` adds two NSECs, each built by
+`covering_nsec()`:
+
+1. **The next-closer cover:** `covering_predecessor(sname)` →
+   `covering_successor(sname)`, where `sname` is the *next-closer name* (the
+   closest encloser plus one label toward the qname), not the qname itself.
+2. **The wildcard cover:** the same construction around `*.<closest encloser>`.
+
+Both use TTL `soa_min_ttl` (RFC 9077). The type bitmap is RRSIG and NSEC,
+unless the owner is an existing name (§5.3.4), in which case it lists that
+name's real types too. If the two NSECs come out identical, `add_rrset()`
+drops the duplicate.
+
+**Why the next-closer name and not the qname.** RFC 4035 doesn't define how a
+validator finds the closest encloser from NSEC records. Unbound
+(`nsec_closest_encloser()` in `val_nsec.c`) takes the longest suffix the qname
+shares with the NSEC's owner or next name, and then requires a wildcard denial
+at `*.` that name. Both endpoints are therefore built as *siblings* of `sname`
+(same parent, same label count), so the longest shared suffix is exactly the
+closest encloser. Building them around a deeper qname would leak extra shared
+labels; the validator would then derive too deep a closest encloser and look
+for a wildcard NSEC that was never sent, giving SERVFAIL ("Missing NSEC
+record"). The span around `sname` still covers the whole qname, since every
+descendant of `sname` sorts between `sname`'s predecessor and successor.
+
+NODATA answers (`nodata_nsec_online`) and referrals (`add_nsec_online`) don't
+use white lies. They use the same matching NSEC as Compact Denial zones (§5.2).
+
+#### 5.3.2 The next name: `covering_successor`
+
+`covering_successor(name)` returns `successor_name(name, origin)`, the
+*subtree successor*: the first name in canonical order after `name` and all of
+its descendants. This is the RFC 9824 §3.4 procedure as corrected by the
+erratum. After lowercasing:
+
+1. If the first label is under 63 octets and the name is under 255, append a
+   0x00 octet to the first label: `nonexist` → `nonexist\000`.
+2. Otherwise increment the last octet of the first label that is below 0xFF,
+   dropping any octets after it (0x40 `@` becomes 0x5B `[`, skipping the
+   uppercase letters): `y{63}` → `y{62}z`.
+3. Otherwise (the label is all 0xFF) remove the label. Return the apex if that
+   is what remains; otherwise repeat on the parent:
+   `\255{63}.foo` → `foo\000`.
+
+Steps 1 and 2 keep the label count, so the next name stays a sibling. The
+true immediate successor, `\000.name`, would not: it makes `name` an apparent
+ancestor of the next name, so Unbound derives `name` itself as the closest
+encloser. Step 3 does change the label count, but the owner (§5.3.3) is still
+a sibling of `name` and shares the right suffix, and Unbound uses whichever
+endpoint shares more.
+
+Because `name` doesn't exist, it has no descendants, so the span between it
+and its subtree successor is empty of real names. The next name is
+**never checked for existence**. An NSEC denies only the names strictly
+between its owner and next name, so the next name may exist (for example, a
+real `foo\000` when the query is for `foo`). Replacing an existing successor
+with a later name would deny that name. (RFC 4470 asks for a next name
+"before any existing name". An existing next name is equally safe: the next
+name of a conventional NSEC is always an existing name.)
+
+#### 5.3.3 The owner: `predecessor_name`
+
+`predecessor_name(name, ideal)` changes only the first label, after
+lowercasing:
+
+- **Decrement** its last octet. 0x5B `[` decrements to 0x40 `@`, skipping
+  the uppercase letters (RFC 4471 §4.2). A last octet of 0x00 is dropped
+  instead, and if that empties the label, the label is removed (the
+  predecessor of `\000.foo` is `foo`).
+- **Pad**, if there is room in both the label (63 octets) and the name
+  (255 octets):
+  - *Good enough* (the default): append one `~` (0x7E): `nonexist` →
+    `nonexiss~`. `~` sorts above every octet in ordinary labels (letters,
+    digits, `-`, `_`, `*`), so the span excludes every ordinary name that
+    begins with `nonexiss`, and the owner prints cleanly.
+  - *Ideal* (the `nsec_ideal_predecessor` preference): pad with 0xFF octets
+    up to the label and name limits: `nonexiss\255{55}`. The span is
+    tighter, but the names are long and ugly.
+  - *No room* (a 63-octet label or a 255-octet name): just the decrement:
+    `y{63}` → `y{62}x`.
+
+These are approximations. The exact predecessor of `nonexist` is
+`nonexiss\255{55}` followed by further leading labels of 0xFF octets up to
+255 octets. The span from the approximate owner is wider: it covers names like
+`nonexiss\127` and the descendants of the owner. Any real name among those is
+handled by the floor check below, so the wider span never denies a real name.
+
+#### 5.3.4 Collision avoidance: `covering_predecessor`
+
+`covering_predecessor(name)` compares the predecessor with the *floor*: the
+greatest existing name (including empty non-terminals and glue) strictly below
+`name`. Every name strictly between the floor and `name` is nonexistent, so
+any owner in [floor, name) is safe:
+
+| Condition | Owner returned |
+|---|---|
+| predecessor > floor (the usual case) | the predecessor |
+| otherwise, floor < `successor_name(floor)` < `name` | `successor_name(floor)` (the "snap") |
+| otherwise | the floor itself, with its real type bitmap |
+
+The snap can't land on a real name: the floor's descendants all lie between
+the floor and its successor, and any that existed below `name` would be the
+floor. The last row covers the cases where no synthetic name fits between the
+floor and `name`. That happens when `name` is a descendant of the floor
+(`\000.@`, `\000.foo`) or is the floor's subtree successor (`foo\000`, with
+`foo` existing). The owner then exists, and RFC 4470 §3 requires that name's
+real NSEC, so `covering_nsec()` lists its real types (an NSEC from `foo`
+listing only RRSIG and NSEC would deny `foo`'s A record).
+
+**Disclosure.** The snap and the floor-as-owner cases reveal the floor's name.
+With the `~` sentinel this only happens when:
+- a real name has a `~`-or-higher octet at the relevant position (a query for
+  `fop` reveals a real `foo\127`); or
+- the query is built to sit just after a real name (it ends in a 0x00 octet,
+  or its first label is `\000`), which reveals only a name the querier already
+  guessed.
+
+So ordinary zones stay unwalkable.
+
+#### 5.3.5 Examples
+
+From the `whitelies.test` test zone (`foo`, `www`, `*.wild`, ENTs `ent` and
+`deep.ent`, the 63-octet delegation `x{63}`, and the 255-octet name
+`e{41}.b{63}.c{63}.d{63}.long`), plus `foo\127` for the snap row:
+
+| Query (nonexistent) | Next-closer NSEC (owner → next) | Note |
+|---|---|---|
+| `nonexist` | `nonexiss~` → `nonexist\000` | Usual case. Wildcard NSEC: `)~` → `*\000`. |
+| `nonexist` (ideal) | `nonexiss\255{55}` → `nonexist\000` | Padded to 63 octets. |
+| `a.b.c` | `b~` → `c\000` | Built around the next-closer name `c`, not the qname. |
+| `foo[` | `foo@~` → `foo[\000` | `[` decrements to `@`, not `Z`. |
+| `y{63}` | `y{62}x` → `y{62}z` | No room for `~` or `\000`; step 2. |
+| `a{41}.b{63}.c{63}.d{63}.long` (255 octets) | `a{40}\096` → `a{40}b` | No room at the name limit (0x60 is `` ` ``). |
+| `\255{63}.foo` | `\255{62}\254.foo` → `foo\000` | Step 3. |
+| `fop` (with `foo\127` existing) | `foo\127\000` → `fop\000` | Snap: `foo~` would span `foo\127`. |
+| `fop` (ideal) | `foo\255{60}` → `fop\000` | No snap: `foo\255{60}` > `foo\127`. |
+| `\000` | `@` → `\000\000` | Floor (the apex) as owner, real bitmap. |
+| `\000.foo` | `foo` → `\000\000.foo` | Floor as owner. |
+| `foo\000` | `foo` → `foo\000\000` | Floor as owner. |
+
+### 5.4 DELEG signing (online)
 
 For online-signed zones the DELEG record at a cut is recognized, placed in the
 referral, and signed dynamically like any authoritative RRset, because
 `AUTH_IN_PARENT_RRTYPES` classifies it as authoritative-in-parent (§2.4). The
 delegation-point NSEC/NSEC3 bitmap includes the DELEG bit because it is built
 from the node's actual present types. `add_nsec_online()`'s special
-covering-next-name form (`owner` → `owner\000`) is triggered by NS **or** DELEG
+covering-next-name form (`owner` → `owner\000`, the RFC 9824 §3.4 subtree
+successor; see §5.2) is triggered by NS **or** DELEG
 at the cut, so a DELEG-only cut gets the same covering NSEC a classic NS
 delegation would.
 
-### 5.4 Supported signature algorithms
+### 5.5 Supported signature algorithms
 
 The **key-generation tool (`adnskeygen`, §9) is restricted to algorithms 8
 (RSASHA256), 13 (ECDSAP256SHA256), and 15 (ED25519)** — the set marked
