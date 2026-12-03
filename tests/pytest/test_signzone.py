@@ -1234,3 +1234,138 @@ def test_mldsa_offline_signing_end_to_end(tmp_path):
                 verified += 1
     # apex SOA + NS + DNSKEY + ns A + www A + www AAAA + NSEC chain (>= 4 NSECs)
     assert verified >= 9
+
+
+# --------------------------------------------------------------------------
+# Private key file creation (0.17.2): the PEM is created 0600 by open(2)
+# itself, never overwrites an existing file or follows a symlink, and with
+# -K the private key is not printed to stdout.
+# --------------------------------------------------------------------------
+
+import dns.dnssec    # noqa: E402
+
+
+def _keygen_material(zone_text="perm.test.", flags=257):
+    """A fresh alg-13 key plus everything write_key_triple needs."""
+    zone = dns.name.from_text(zone_text)
+    priv, pub = adns.keygen.generate_key(13)
+    rdata = adns.keygen.dnskey_rdata_for(pub, 13, flags)
+    keytag = dns.dnssec.key_id(rdata)
+    rrset = adns.keygen.build_dnskey_rrset(zone, rdata)
+    ds = dns.dnssec.make_ds(zone, rdata, algorithm=2) if flags & 1 else None
+    basename = adns.crypto.key_basename(zone_text.rstrip("."), 13, keytag)
+    return zone, priv, keytag, rrset, ds, basename
+
+
+@pytest.fixture
+def permissive_umask():
+    """Run the test under umask 022, under which a plain open() would make
+    the file 0644."""
+    old = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
+def test_private_key_owner_only_before_any_write(tmp_path, monkeypatch,
+                                                 permissive_umask):  # pylint: disable=unused-argument,redefined-outer-name
+    """The PEM's mode is already 0600 when the descriptor is handed to the
+    writer, i.e. before any secret byte is written -- no readable window."""
+    zone, priv, keytag, rrset, ds, basename = _keygen_material()
+    modes = []
+    real_fdopen = os.fdopen
+
+    def spy_fdopen(fd, *args, **kwargs):
+        st = os.fstat(fd)
+        modes.append((st.st_mode & 0o777, st.st_size))
+        return real_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(adns.keygen.os, "fdopen", spy_fdopen)
+    adns.keygen.write_key_triple(str(tmp_path), zone, 13, keytag, priv,
+                                 rrset, ds)
+    assert modes == [(0o600, 0)]
+    pem = tmp_path / (basename + ".pem")
+    assert (pem.stat().st_mode & 0o777) == 0o600
+    assert adns.crypto.load_private_key(str(pem)) is not None
+
+
+def test_new_keydir_is_owner_only(tmp_path, permissive_umask):  # pylint: disable=unused-argument,redefined-outer-name
+    zone, priv, keytag, rrset, ds, _ = _keygen_material()
+    keydir = tmp_path / "keys"
+    adns.keygen.write_key_triple(str(keydir), zone, 13, keytag, priv,
+                                 rrset, ds)
+    assert (keydir.stat().st_mode & 0o777) == 0o700
+
+
+@pytest.mark.parametrize("suffix", [".pem", ".prepublish.pem", ".dnskey",
+                                    ".ds"])
+def test_existing_key_file_not_overwritten(tmp_path, suffix):
+    """Any existing file of the triple (or the other PEM variant) -- e.g. a
+    keytag collision, or a file pre-planted in a shared directory -- is
+    refused before anything is written."""
+    zone, priv, keytag, rrset, ds, basename = _keygen_material()
+    existing = tmp_path / (basename + suffix)
+    existing.write_text("existing\n")
+    existing.chmod(0o666)
+    with pytest.raises(FileExistsError):
+        adns.keygen.write_key_triple(str(tmp_path), zone, 13, keytag, priv,
+                                     rrset, ds)
+    assert existing.read_text() == "existing\n"
+    assert [p.name for p in tmp_path.iterdir()] == [existing.name]
+
+
+def test_pem_symlink_not_followed(tmp_path):
+    """A symlink at the PEM path is refused; its target is untouched."""
+    zone, priv, keytag, rrset, ds, basename = _keygen_material()
+    target = tmp_path / "target"
+    target.write_text("target\n")
+    (tmp_path / (basename + ".pem")).symlink_to(target)
+    with pytest.raises(FileExistsError):
+        adns.keygen.write_key_triple(str(tmp_path), zone, 13, keytag, priv,
+                                     rrset, ds)
+    assert target.read_text() == "target\n"
+
+
+def test_write_private_key_file_is_exclusive(tmp_path):
+    """The O_EXCL backstop itself, independent of write_key_triple's
+    pre-check (which a racing creator could slip past)."""
+    path = tmp_path / "k.pem"
+    path.write_text("existing\n")
+    with pytest.raises(FileExistsError):
+        adns.keygen.write_private_key_file(str(path), "secret\n")
+    assert path.read_text() == "existing\n"
+
+
+def test_cli_keydir_does_not_print_private_key(tmp_path):
+    result = subprocess.run(
+        GENKEY + ["quiet.test", "-K", str(tmp_path / "keys")],
+        capture_output=True, text=True, check=True, env=SUBPROCESS_ENV)
+    assert "PRIVATE KEY" not in result.stdout
+    assert "### DNSKEY RRset:" in result.stdout
+    assert "### Wrote key files: quiet.test+013+" in result.stdout
+
+
+def test_cli_without_keydir_prints_private_key():
+    result = subprocess.run(
+        GENKEY + ["loud.test"],
+        capture_output=True, text=True, check=True, env=SUBPROCESS_ENV)
+    assert "-----BEGIN PRIVATE KEY-----" in result.stdout
+
+
+def test_cli_collision_clean_error_and_no_output(tmp_path, monkeypatch,
+                                                 capsys):
+    """A keytag collision exits with a clean message, printing nothing (in
+    particular no private key)."""
+    zone, priv, _keytag, _rrset, _ds, basename = _keygen_material(
+        "collide.test.")
+    (tmp_path / (basename + ".pem")).write_text("existing\n")
+    monkeypatch.setattr(adns.keygen, "generate_key",
+                        lambda alg, bits: (priv, priv.public_key()))
+    monkeypatch.setattr(sys, "argv",
+                        ["adnskeygen", zone.to_text(), "-K", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        adns.keygen.main()
+    assert "already exists" in str(exc.value)
+    assert basename in str(exc.value)
+    assert capsys.readouterr().out == ""

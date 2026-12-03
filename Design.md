@@ -702,13 +702,31 @@ in draft-huque-dnsop-multi-alg-rules.
 `adns/keygen.py` (console script `adnskeygen`, `adns.keygen:main`; also
 runnable as `python3 -m adns.keygen`) generates an RSASHA256 (alg 8),
 ECDSA P-256 (alg 13), Ed25519 (alg 15), Ed448 (alg 16), or ML-DSA-44 (alg 18)
-key and prints the private PEM, the DNSKEY RDATA/keytag, and
-the DNSKEY RRset. With `-K DIR` it writes the keytag-named triple the signer
+key and prints the DNSKEY RDATA/keytag, the DNSKEY RRset, and (for SEP keys)
+the DS. With `-K DIR` it writes the keytag-named triple the signer
 consumes: `<zone>+<alg>+<keytag>.{pem,dnskey}`, plus `.ds` **only for SEP keys**
 (KSK/CSK) — a plain ZSK gets no DS, matching common operator practice.
 `--prepublish` writes the private key as `.prepublish.pem` so the DNSKEY can be
 pre-published while the signer ignores it until it is activated by renaming to
 `.pem`.
+
+**Private key handling (0.17.2).** Without `-K`, the private PEM is printed to
+stdout; that is its only copy. With `-K`, it is written only to the keydir and
+not printed, so it doesn't land in terminal scrollback or captured logs. The
+files are written before anything is printed, so a failed write produces no
+output. The PEM (unencrypted PKCS8) is created with
+`os.open(path, O_WRONLY|O_CREAT|O_EXCL, 0o600)`, so its mode is set by
+open(2) itself, before any secret byte is written. Previously it was created
+with the umask-derived mode, written, and then chmod'ed 0600. That left a
+window in which another local user could open it, and a later chmod does not
+revoke an already-open descriptor. `O_EXCL` also refuses an existing file or
+symlink at the path, so a file pre-planted in a shared directory isn't written
+into. Before writing, `write_key_triple` checks that none of
+`.pem`/`.prepublish.pem`/`.dnskey`/`.ds` exists for the basename, and raises
+`FileExistsError` if one does. In practice that means a keytag collision with
+an existing key, which used to be silently overwritten. The CLI reports it and
+asks for a rerun. A keydir created by `adnskeygen` is made 0700. The `.dnskey`
+and `.ds` files are public and use ordinary file creation.
 
 ---
 

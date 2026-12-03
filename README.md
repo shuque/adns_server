@@ -124,7 +124,7 @@ pip3 install git+https://github.com/shuque/adns_server.git
 ```
 
 To install a specific released version, append the tag, e.g.
-`...adns_server.git@v0.17.1`.
+`...adns_server.git@v0.17.2`.
 
 For development, install in editable mode from a local checkout so that the
 console scripts (`adns-server`, `signzone`, `adnskeygen`) point back at your
@@ -219,7 +219,8 @@ options:
   -b N, --bits N        RSA key size in bits for algorithm 8; ignored for
                         13/15/16/18 (default: 1280, minimum: 1280)
   -f N                  Value of DNSKEY flags field (default: 257)
-  -K DIR, --keydir DIR  write keytag-named .pem/.dnskey/.ds triple here
+  -K DIR, --keydir DIR  write keytag-named .pem/.dnskey/.ds triple here (the
+                        private key is then not printed)
   --prepublish          write the private key as .prepublish.pem so the
                         DNSKEY can be pre-published while signzone ignores
                         it until it is renamed to .pem (requires -K)
@@ -259,6 +260,14 @@ path-MTU). Algorithm 18 requires a `cryptography` build with ML-DSA support
 or online signing: it serves zones pre-signed with any algorithm supported by
 dnspython/`cryptography` (e.g. RSA zones signed by BIND's `dnssec-signzone`) and
 can online-sign with any algorithm `adnskeygen` produces (8, 13, 15, 16, 18).
+
+Without `-K`, the private key is printed to standard output, as in the example
+above, and goes nowhere else. With `-K DIR`, it is written only to
+`DIR/<zone>+<alg>+<keytag>.pem` (or `.prepublish.pem`) and is not printed. That
+file is created owner-only (mode 0600) before any key material is written, and
+a keydir created by `adnskeygen` is made 0700. Existing files are never
+overwritten: if any file of the triple already exists (e.g. a keytag collision
+with an existing key), `adnskeygen` exits with an error and writes nothing.
 
 ## Generating DELEG / DELEGPARAM Records
 

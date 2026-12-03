@@ -8,6 +8,7 @@ online DNSSEC signing.
 
 import argparse
 import base64
+import errno
 import os
 import dns.name
 import dns.dnssec
@@ -55,7 +56,8 @@ def process_arguments():
                         default=257,
                         help="Value of DNSKEY flags field (default: %(default)d)")
     parser.add_argument("-K", "--keydir", metavar='DIR', default=None,
-                        help="write keytag-named .pem/.dnskey/.ds triple here")
+                        help="write keytag-named .pem/.dnskey/.ds triple here "
+                             "(the private key is then not printed)")
     parser.add_argument("--prepublish", action="store_true",
                         help="write the private key as .prepublish.pem so the "
                              "DNSKEY can be pre-published while signzone "
@@ -135,6 +137,23 @@ def build_dnskey_rrset(zone, dnskey_rdata):
     return rrset
 
 
+def write_private_key_file(path, data):
+    """
+    Create path owner-only (0600) before writing any secret bytes to it.
+
+    The mode is applied by open(2) itself, so there is no window in which
+    the file is group/other-readable (a later chmod would not revoke a
+    descriptor another user opened in the meantime); the umask can only
+    remove bits. O_EXCL refuses an existing file or symlink (POSIX: O_CREAT
+    with O_EXCL does not follow a symlink), so a file pre-planted in a shared
+    directory, or an existing key with a colliding keytag, raises
+    FileExistsError instead of being written into or overwritten.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(data)
+
+
 def write_key_triple(keydir, zone, algorithm, keytag, private_key,  # pylint: disable=too-many-positional-arguments
                      dnskey_rrset, ds_rr, prepublish=False):
     """
@@ -150,26 +169,42 @@ def write_key_triple(keydir, zone, algorithm, keytag, private_key,  # pylint: di
     exact-match key discovery ignores it (the DNSKEY is published but not used
     to sign) until an operator activates it by renaming to <basename>.pem. The
     .dnskey and .ds companions are written unchanged.
+
+    Nothing is overwritten: if any file of the triple, or the other private
+    key variant (.pem / .prepublish.pem), already exists -- in practice a
+    keytag collision with an existing key -- FileExistsError is raised before
+    anything is written. The private key file is created 0600 (see
+    write_private_key_file); a keydir created here is made 0700.
     """
-    os.makedirs(keydir, exist_ok=True)
+    os.makedirs(keydir, mode=0o700, exist_ok=True)
     basename = key_basename(zone.to_text().rstrip('.'), algorithm, keytag)
     pem_suffix = ".prepublish.pem" if prepublish else ".pem"
     pem_path = os.path.join(keydir, basename + pem_suffix)
-    with open(pem_path, "w", encoding="utf-8") as f:
-        f.write(pem_data_for_private_key(private_key))
-    os.chmod(pem_path, 0o600)
-    with open(os.path.join(keydir, basename + ".dnskey"), "w",
-              encoding="utf-8") as f:
+    dnskey_path = os.path.join(keydir, basename + ".dnskey")
+    ds_path = os.path.join(keydir, basename + ".ds")
+    for suffix in (".pem", ".prepublish.pem", ".dnskey", ".ds"):
+        path = os.path.join(keydir, basename + suffix)
+        if os.path.lexists(path):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST),
+                                  path)
+    write_private_key_file(pem_path, pem_data_for_private_key(private_key))
+    with open(dnskey_path, "w", encoding="utf-8") as f:
         f.write(dnskey_rrset.to_text() + "\n")
     if ds_rr is not None:
-        with open(os.path.join(keydir, basename + ".ds"), "w",
-                  encoding="utf-8") as f:
+        with open(ds_path, "w", encoding="utf-8") as f:
             f.write(f"{zone.to_text()} IN DS {ds_rr.to_text()}\n")
     return basename
 
 
 def main():
-    """CLI entry point."""
+    """
+    CLI entry point.
+
+    Without -K the private key PEM is printed to stdout (the only place it
+    goes). With -K it is written owner-only to the keydir and not printed, so
+    it doesn't end up in terminal scrollback or captured logs; the files are
+    written before anything is printed, so a collision exits with no output.
+    """
 
     config = process_arguments()
     if config.prepublish and not config.keydir:
@@ -180,20 +215,10 @@ def main():
         private_key, public_key = generate_key(config.algorithm, config.bits)
     except ValueError as exc:
         raise SystemExit(f"adnskeygen: {exc}") from exc
-    print("### Private Key file contents:")
-    print(pem_data_for_private_key(private_key))
 
     dnskey_rdata = dnskey_rdata_for(public_key, config.algorithm, config.flags)
-    print("### DNSKEY RDATA:")
-    print(dnskey_rdata)
     keytag = dns.dnssec.key_id(dnskey_rdata)
-    print("### DNSKEY keytag:", keytag)
-    print('')
-
     dnskey_rrset = build_dnskey_rrset(zone, dnskey_rdata)
-    print("### DNSKEY RRset:")
-    print(dnskey_rrset)
-    print('')
 
     # DS is only emitted for SEP keys (KSK/CSK): a plain ZONE-flag key (ZSK) is
     # not a secure entry point in common operator practice, so no DS is useful.
@@ -201,14 +226,36 @@ def main():
     # ever needed, its DS is easy to derive separately from the DNSKEY.)
     ds = (dns.dnssec.make_ds(zone, dnskey_rdata, algorithm=2)
           if config.flags & SEP else None)
+
+    basename = None
+    if config.keydir:
+        try:
+            basename = write_key_triple(config.keydir, zone, config.algorithm,
+                                        keytag, private_key, dnskey_rrset, ds,
+                                        prepublish=config.prepublish)
+        except FileExistsError as exc:
+            raise SystemExit(
+                f"adnskeygen: {exc.filename} already exists (keytag "
+                "collision with an existing key?); not overwriting. Rerun "
+                "to generate a new key.") from exc
+    else:
+        print("### Private Key file contents:")
+        print(pem_data_for_private_key(private_key))
+
+    print("### DNSKEY RDATA:")
+    print(dnskey_rdata)
+    print("### DNSKEY keytag:", keytag)
+    print('')
+
+    print("### DNSKEY RRset:")
+    print(dnskey_rrset)
+    print('')
+
     if ds is not None:
         print("### DS record")
         print(ds)
 
-    if config.keydir:
-        basename = write_key_triple(config.keydir, zone, config.algorithm,
-                                    keytag, private_key, dnskey_rrset, ds,
-                                    prepublish=config.prepublish)
+    if basename is not None:
         pem_suffix = "prepublish.pem" if config.prepublish else "pem"
         files = f"{{{pem_suffix},dnskey,ds}}" if ds is not None \
             else f"{{{pem_suffix},dnskey}}"
