@@ -16,7 +16,8 @@ Two modalities:
   * Direct-import unit tests: exercise Zone.covering_predecessor /
     covering_successor and the module-level predecessor/successor helpers,
     including the collision case where the syntactic predecessor would span a
-    real zone name and must snap to the real floor's successor.
+    real zone name and must snap to the real floor's successor, or to the
+    floor itself when that successor doesn't sort below the qname.
 """
 
 import os
@@ -25,6 +26,7 @@ import sys
 import dns.name
 import dns.rdatatype
 import dns.zone
+import pytest
 
 import dnsutil as du
 
@@ -148,6 +150,36 @@ def test_nxdomain_next_preserves_closest_encloser(query, dnskey):
         # so a strict validator must derive that same closest encloser.
         assert any(du.nsec_covers(w, "*.whitelies.test")
                    for w in _nsecs(r.authority))
+    du.validate_all(r, dnskey(ZONE), ZONE)
+
+
+@pytest.mark.parametrize("case", [
+    # Below the apex: the snap whitelies\000.test would be outside the zone.
+    ("\\000.whitelies.test.", "whitelies.test.",
+     "\\000\\000.whitelies.test.", {"SOA", "NS", "DNSKEY"}),
+    # Below foo: the snap foo\000 would sort after the qname.
+    ("\\000.foo.whitelies.test.", "foo.whitelies.test.",
+     "\\000\\000.foo.whitelies.test.", {"A"}),
+    # foo\000 is foo's subtree successor: the snap would equal the qname.
+    ("foo\\000.whitelies.test.", "foo.whitelies.test.",
+     "foo\\000\\000.whitelies.test.", {"A"}),
+])
+def test_nxdomain_owner_is_existing_floor(query, dnskey, case):
+    """
+    When no synthetic name fits between the floor (the greatest existing name
+    below the qname) and the qname, the covering NSEC's owner is the floor
+    itself, with the floor's real type bitmap.
+    """
+    qname, owner, nxt, types = case
+    qname = dns.name.from_text(qname)
+    r = query(qname, "A", do=True)
+    assert du.rcode(r) == "NXDOMAIN"
+    covering = [n for n in _nsecs(r.authority) if du.nsec_covers(n, qname)]
+    assert len(covering) == 1
+    nsec = covering[0]
+    assert nsec.name == dns.name.from_text(owner)
+    assert nsec[0].next == dns.name.from_text(nxt)
+    assert types | {"RRSIG", "NSEC"} <= du.nsec_bitmap(nsec)
     du.validate_all(r, dnskey(ZONE), ZONE)
 
 
@@ -326,6 +358,31 @@ def test_covering_predecessor_nothing_below():
     qname = _n("aaa.whitelies.test.")
     pred = zone.covering_predecessor(qname)
     assert pred == adns.predecessor_name(qname)
+
+
+def test_covering_predecessor_floor_is_apex():
+    """
+    \\000.apex: the syntactic predecessor is the apex itself, and the snap
+    (whitelies\\000.test) is outside the zone, so the owner is the apex.
+    """
+    zone = _zone(["foo IN A 192.0.2.1"])
+    assert zone.covering_predecessor(_n("\\000.whitelies.test.")) == \
+        _n("whitelies.test.")
+
+
+def test_covering_predecessor_floor_is_parent():
+    """\\000.foo: the snap foo\\000 sorts after the qname; the owner is foo."""
+    zone = _zone(["foo IN A 192.0.2.1"])
+    assert zone.covering_predecessor(_n("\\000.foo.whitelies.test.")) == \
+        _n("foo.whitelies.test.")
+
+
+def test_covering_predecessor_name_is_floor_successor():
+    """fo\\000 with fo existing: the snap would be the qname itself."""
+    zone = _zone(["fo IN A 192.0.2.1"])
+    assert zone.covering_predecessor(_n("fo\\000.whitelies.test.")) == \
+        _n("fo.whitelies.test.")
+
 
 
 def test_covering_successor_normal():

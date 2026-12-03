@@ -271,7 +271,7 @@ def test_compact_nxdomain_254_octets(query, dnskey):
     qname = _name(_lab(b"a", 49), B63, C63, D63, origin=DELEG)
     assert len(qname.to_wire()) == 254
     r = query(qname, "A", do=True)
-    assert du.rcode(r) in ("NOERROR", "NXDOMAIN")
+    assert du.rcode(r) in {"NOERROR", "NXDOMAIN"}
     nsec = _only_nsec(r)
     assert nsec.name == qname
     assert nsec[0].next == _name(_lab(b"a", 49) + b"\x00", B63, C63, D63,

@@ -199,9 +199,9 @@ class DenialMixin:
 
         Two NSECs are synthesized: one whose interval covers the queried name,
         and one covering the relevant wildcard (*.<closest-encloser>) to prove
-        no wildcard would have matched. Both owner names are collision-checked
-        against the real zone (Zone.covering_predecessor / covering_successor)
-        so a synthetic name never spans or denies an existing name.
+        no wildcard would have matched. Both owner names are chosen against the
+        real zone (Zone.covering_predecessor) so an NSEC never spans or denies
+        an existing name.
 
         The covering interval for the qname is built around the next-closer
         name (sname = closest-encloser plus one label toward the qname), NOT the
@@ -219,21 +219,27 @@ class DenialMixin:
         successor.
         """
         self.response.set_rcode(dns.rcode.NXDOMAIN)
-        ideal = self.ctx.prefs.nsec_ideal_predecessor
-        rrtypes = [dns.rdatatype.RRSIG, dns.rdatatype.NSEC]
-
-        nsec_qname = make_nsec_rrset(
-            zobj.covering_predecessor(sname, ideal=ideal),
-            zobj.covering_successor(sname),
-            rrtypes, zobj.soa_min_ttl)
-        self.add_rrset(zobj, self.response.authority, nsec_qname)
-
+        self.add_rrset(zobj, self.response.authority,
+                       self.covering_nsec(zobj, sname))
         wildcard = dns.name.Name((b'*',) + sname.parent().labels)
-        nsec_wildcard = make_nsec_rrset(
-            zobj.covering_predecessor(wildcard, ideal=ideal),
-            zobj.covering_successor(wildcard),
-            rrtypes, zobj.soa_min_ttl)
-        self.add_rrset(zobj, self.response.authority, nsec_wildcard)
+        self.add_rrset(zobj, self.response.authority,
+                       self.covering_nsec(zobj, wildcard))
+
+    def covering_nsec(self, zobj, name):
+        """
+        Return an RFC 4470 NSEC RRset covering the nonexistent `name`. The
+        owner is normally synthetic (bitmap RRSIG and NSEC only), but
+        covering_predecessor() can return an existing name, whose NSEC must
+        then list that name's real types.
+        """
+        ideal = self.ctx.prefs.nsec_ideal_predecessor
+        owner = zobj.covering_predecessor(name, ideal=ideal)
+        rrtypes = [dns.rdatatype.RRSIG, dns.rdatatype.NSEC]
+        node = zobj.get_node(owner)
+        if node is not None:
+            rrtypes = [x.rdtype for x in node.rdatasets] + rrtypes
+        return make_nsec_rrset(owner, zobj.covering_successor(name),
+                               rrtypes, zobj.soa_min_ttl)
 
     def nxdomain_nsec3_online(self, zobj, sname):
         """

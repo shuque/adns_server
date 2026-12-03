@@ -141,29 +141,41 @@ class Zone(dns.zone.Zone):
 
     def covering_predecessor(self, name, ideal=False):
         """
-        Return an RFC 4470 minimally-covering predecessor of `name` that is
-        guaranteed not to collide with, or span across, any existing name in
-        the zone. The result P satisfies floor < P < name, where floor is the
-        greatest existing owner name strictly less than `name`.
+        Return the owner name for an RFC 4470 covering NSEC around the
+        nonexistent `name`: a name P with floor <= P < name, where floor is
+        the greatest existing name strictly less than `name`. Every name
+        strictly between floor and `name` is nonexistent, so an NSEC from P
+        never denies a real name.
 
         The syntactic predecessor (predecessor_name) is used when it sorts
-        above the real floor; otherwise it would span or land on a real name,
-        so we snap to successor_name(floor) -- the smallest name strictly
-        greater than the real predecessor and still below `name`. With the
-        default '~' sentinel this snap can only happen when a real name
-        contains a '~'-or-higher octet at the relevant position, so normal
-        zones never snap and never reveal a real name.
+        above the floor. Otherwise it would land on or span the floor, so we
+        snap to successor_name(floor): the first name after the floor and its
+        descendants (none of which exist below `name`, or one would be the
+        floor). That snap is still below `name` unless `name` is itself a
+        descendant of the floor, or the floor's subtree successor -- e.g. the
+        floor is the apex, or `name` is floor\\000 or \\000.floor. Then
+        there is no synthetic name to use, and the floor itself is returned.
+        That owner exists, so the caller must give the NSEC the floor's real
+        type bitmap.
+
+        Snapping reveals the floor's name (as the owner, or inside the snapped
+        name). With the default '~' sentinel that only happens when a real
+        name has a '~'-or-higher octet at the relevant position, or the query
+        is built to sit just after a real name (`name` ends in a 0x00 octet,
+        or its first label is \\000), so ordinary queries in ordinary zones
+        never reveal a real name.
         """
         candidate = predecessor_name(name, ideal=ideal)
         index = self.nodes.bisect_left(name) - 1
         if index < 0:
             return candidate                      # nothing below name; safe
         floor = self.nodes.peekitem(index)[0]
-        if candidate <= floor:
-            # Synthetic predecessor would span or hit a real name; snap to the
-            # successor of the real floor (floor < \000.floor < name).
-            return successor_name(floor, self.origin)
-        return candidate
+        if candidate > floor:
+            return candidate
+        snap = successor_name(floor, self.origin)
+        if floor < snap < name:
+            return snap
+        return floor
 
     def covering_successor(self, name):
         """
