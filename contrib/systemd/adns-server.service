@@ -1,0 +1,63 @@
+# Sample systemd unit for adns-server.
+#
+# See contrib/systemd/README.md for installation. Paths assume adns-server is
+# installed in a venv at /opt/adns and the configuration, zones and keys live
+# under /usr/local/etc/adns; adjust ExecStart= if yours differ.
+#
+# The server runs in the foreground (-f) as the unprivileged "adns" user, and
+# is granted only CAP_NET_BIND_SERVICE so it can bind port 53. Don't set
+# "user"/"group" in the server's config file with this unit: the server only
+# drops privileges when started as root.
+
+[Unit]
+Description=adns-server authoritative DNS server
+Documentation=https://github.com/shuque/adns_server
+After=network-online.target
+Wants=network-online.target
+# Stop restarting after 5 failures in 2 minutes (e.g. a broken zone file).
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=adns
+Group=adns
+# Logs go to stdout, i.e. the journal; don't let Python block-buffer them.
+Environment=PYTHONUNBUFFERED=1
+# Use an absolute -c path: in the foreground the server doesn't chdir, and a
+# SIGHUP reload re-reads the config file by the same path.
+ExecStart=/opt/adns/bin/adns-server -f -c /usr/local/etc/adns/adnsconfig.yaml
+# SIGHUP re-reads the config and zone files and clears the signature cache.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+
+# Privileges: bind port 53 without root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+# Sandboxing. The server only reads its config, zones and keys, so the whole
+# file system can be read-only. If you keep zones under /home, drop
+# ProtectHome=.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

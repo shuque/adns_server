@@ -200,6 +200,13 @@ zones:
     private_key: "/path/to/privatekey.pem"
 ```
 
+### Running under systemd
+
+A sample systemd unit, `contrib/systemd/adns-server.service`, runs the server
+as an unprivileged user with only the capability to bind port 53, supports
+`systemctl start`/`stop`/`restart`/`reload`, and restarts it on failure. See
+[contrib/systemd/README.md](contrib/systemd/README.md) for installation.
+
 ### Key Generation for DNSSEC Signing
 
 This package also includes a small console script, `adnskeygen` (`adns/keygen.py`,
