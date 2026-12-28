@@ -9,7 +9,7 @@ import warnings
 
 from cryptography.utils import CryptographyDeprecationWarning
 
-__version__ = '0.17.2'
+__version__ = '0.17.3'
 
 # cryptography 51 deprecates DSA. dnspython (2.7.0 at least) touches the DSA
 # classes when it imports dns.dnssecalgs.dsa, which it does on first use of

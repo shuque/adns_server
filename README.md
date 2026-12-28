@@ -127,7 +127,7 @@ pip3 install git+https://github.com/shuque/adns_server.git
 ```
 
 To install a specific released version, append the tag, e.g.
-`...adns_server.git@v0.17.2`.
+`...adns_server.git@v0.17.3`.
 
 For development, install in editable mode from a local checkout so that the
 console scripts (`adns-server`, `signzone`, `adnskeygen`, `deleg-rdata`) point
