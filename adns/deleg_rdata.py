@@ -31,6 +31,7 @@ from adns import deleg
 def process_arguments():
     """Process command line arguments."""
     parser = argparse.ArgumentParser(
+        prog="deleg-rdata",
         description="Generate a DELEG/DELEGPARAM RR in RFC 3597 generic "
                     "format from DelegInfo key=value pairs.")
     parser.add_argument("owner", help="owner (domain) name of the record")

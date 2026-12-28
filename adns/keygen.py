@@ -39,7 +39,7 @@ ALG_MLDSA44 = 18
 def process_arguments():
     """Process command line arguments"""
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(prog="adnskeygen")
     parser.add_argument("zone", help="DNS zone name")
     parser.add_argument("-a", type=int, dest='algorithm', metavar='N',
                         default=13,

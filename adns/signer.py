@@ -448,6 +448,7 @@ def sign_zone(zone, keys, inception, base_expiration, jitter):
 def make_arg_parser():
     """Build the signzone argument parser (Signer.md §2)."""
     parser = argparse.ArgumentParser(
+        prog="signzone",
         description="Offline DNSSEC zone signer (NSEC/NSEC3, KSK/ZSK or CSK).")
     parser.add_argument("zonename", help="zone origin (e.g. example.com)")
     parser.add_argument("zonefile", help="unsigned zone file")
