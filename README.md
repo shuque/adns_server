@@ -67,8 +67,8 @@ full CLI, key-discovery rules, and signing pipeline.
 The server implements the authoritative-server behavior for DELEG, a newly
 proposed mechanism for extensible delegation capabilities in the DNS. The
 implementation follows
-[draft-ietf-deleg-10](https://datatracker.ietf.org/doc/draft-ietf-deleg/) and
-[draft-ietf-dnsop-delext-08](https://datatracker.ietf.org/doc/draft-ietf-dnsop-delext/).
+[draft-ietf-deleg-11](https://datatracker.ietf.org/doc/draft-ietf-deleg/) and
+[draft-ietf-dnsop-delext-10](https://datatracker.ietf.org/doc/draft-ietf-dnsop-delext/).
 DELEG is modeled on the DS record: a DELEG record appears in the parent zone at
 the delegation point, is authoritative in the parent, and creates a zone cut.
 It uses the (pre-standardization) RR type code 61440 (`TYPE61440`); the
@@ -101,13 +101,16 @@ Existence — see **[DELEG.md](DELEG.md)**.
 
 ### Pre-requisites
 
-* Python 3
-* Python Cryptography module
-* The dnspython module, version 2.3 or greater
+* Python 3.9 or later
+* Python Cryptography module, version 43.0.0 or later (50.0.0 or later, with
+  ML-DSA support, for algorithm 18)
+* The dnspython module, version 2.7.0 or later
 * sortedcontainers
 * PyYAML module
 * siphash module (for DNS cookie support)
-* cachetools (for online signature cache)
+* cachetools, version 5.4.0 or later (for the online signature cache)
+
+`pip3 install` (below) pulls these in automatically.
 
 ### Installation
 
@@ -127,8 +130,8 @@ To install a specific released version, append the tag, e.g.
 `...adns_server.git@v0.17.2`.
 
 For development, install in editable mode from a local checkout so that the
-console scripts (`adns-server`, `signzone`, `adnskeygen`) point back at your
-working tree and pick up edits without reinstalling:
+console scripts (`adns-server`, `signzone`, `adnskeygen`, `deleg-rdata`) point
+back at your working tree and pick up edits without reinstalling:
 
 ```
 pip3 install -e .
@@ -136,7 +139,7 @@ pip3 install -e .
 
 Without any install, the entry points can also be run directly from the repo
 as modules: `python3 -m adns`, `python3 -m adns.signer`, `python3 -m
-adns.keygen`.
+adns.keygen`, `python3 -m adns.deleg_rdata`.
 
 ### Usage
 
@@ -169,7 +172,7 @@ Note: a configuration file that minimally specifies the zones to load must be pr
 ### Configuration file
 
 An example configuration file looks like the following. At a minimum
-it needs so specify the "zones:" section, defining the zone names and
+it needs to specify the "zones:" section, defining the zone names and
 zone files for each zone that the server will serve.
 
 The configuration file supports additional options beyond what can
@@ -190,9 +193,9 @@ zones:
   - name: "signedzone.com"
     dnssec: true
     file: "zonefile.signedzone"
-  - name "onlinesigning.com"
+  - name: "onlinesigning.com"
     dnssec: true
-    file "zonefile.onlinesigning"
+    file: "zonefile.onlinesigning"
     dynamic_signing: true
     private_key: "/path/to/privatekey.pem"
 ```
@@ -224,13 +227,13 @@ options:
   --prepublish          write the private key as .prepublish.pem so the
                         DNSKEY can be pre-published while signzone ignores
                         it until it is renamed to .pem (requires -K)
-  ```
+```
 
-  An example usage to generate an ECDSA NIST P256 (algorithm 13)
-  key for example.com follows.
+An example usage to generate an ECDSA NIST P256 (algorithm 13)
+key for example.com follows.
 
-  ```
-  $ adnskeygen example.com
+```
+$ adnskeygen example.com
 ### Private Key file contents:
 -----BEGIN PRIVATE KEY-----
 XXXXXXX+++++++++++++++++++++REDACTEDKEY+++++++++++++++++XXXXXXXX

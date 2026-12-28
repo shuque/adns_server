@@ -1,6 +1,9 @@
 # DELEG support in adns_server
 
-Implementation notes for the DELEG delegation mechanism in `adns_server.py`.
+Implementation notes for the DELEG delegation mechanism in adns_server. The
+serving logic is in `adns/response.py` (the `ReferralMixin` and
+`DenialMixin` classes), the type codes and flags are in `adns/constants.py`,
+and the DelegInfo codec is in `adns/deleg.py`.
 
 ## Specifications
 
@@ -141,24 +144,25 @@ neither sets it nor depends on it.
 | `add_new_delegation_only_ede()` | Adds the "New Delegation Only" EDE |
 | `add_nsec_matching()`, `add_nsec_online()` | NSEC/NSEC3 matching a name; the covering next-name form fires on NS **or** DELEG at a cut |
 
-## Generating DELEG/DELEGPARAM records: `deleg_rdata.py`
+## Generating DELEG/DELEGPARAM records: `deleg-rdata`
 
 DELEG and DELEGPARAM RDATA uses the SVCB `SvcParams` wire encoding (deleg-11
-Section 3), which most zone-editing tools cannot produce. The `deleg_rdata.py`
-helper (in the repository root) generates a zonefile-ready resource record in
-RFC 3597 generic (`\#`) format from presentation-format `DelegInfoKey=value`
-pairs:
+Section 3), which most zone-editing tools cannot produce. The `deleg-rdata`
+console script (`adns/deleg_rdata.py`, a thin front end over the `adns.deleg`
+codec; also runnable as `python3 -m adns.deleg_rdata`) generates a
+zonefile-ready resource record in RFC 3597 generic (`\#`) format from
+presentation-format `DelegInfoKey=value` pairs:
 
 ```
-$ ./deleg_rdata.py child.example. server-ipv4=192.0.2.1 server-ipv6=2001:db8::1
+$ deleg-rdata child.example. server-ipv4=192.0.2.1 server-ipv6=2001:db8::1
 child.example. IN TYPE61440 \# 28 00010004c00002010002001020010db8000000000000000000000001
 ```
 
 Usage:
 
 ```
-deleg_rdata.py [--type DELEG|DELEGPARAM] [--ttl N] [--origin NAME] [--strict] \
-               [-v] <owner> <key=value> ...
+deleg-rdata [--type DELEG|DELEGPARAM] [--ttl N] [--origin NAME] [--strict] \
+            [-v] <owner> <key=value> ...
 ```
 
 - `--type` selects DELEG (61440, default) or DELEGPARAM (65433); both share the
@@ -188,9 +192,6 @@ expected wire bytes there are the draft's hand-computed hex, so they are an
 independent conformance oracle rather than a self-consistency check. The
 `server-name` vector (`NS2.EXAMPLE.NET.`) also confirms that names in a
 DelegInfo value are **not** downcased on the wire.
-
-Some of the current DELEG records in the example zones under `zones/` predate
-the finalized Section 3 format and should be regenerated with this tool.
 
 ## Compact Denial of Existence (CDOE) and DELEG occlusion
 

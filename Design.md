@@ -61,7 +61,7 @@ signature cache.
 The data model is the foundation the rest of the system builds on, and it lives
 in `adns/zone.py` so both the server and the offline signer share the same
 notion of what a zone is. (`load_private_key`/`key_basename` live in
-`adns/crypto.py`.
+`adns/crypto.py`.)
 
 ### 2.1 The `Zone` subclass and its `SortedDict` backend
 
@@ -518,11 +518,11 @@ delegation would.
 
 ### 5.5 Supported signature algorithms
 
-The **key-generation tool (`adnskeygen`, §9) is restricted to algorithms 8
-(RSASHA256), 13 (ECDSAP256SHA256), and 15 (ED25519)** — the set marked
-RECOMMENDED for signing in the IANA DNSSEC Algorithm Numbers registry — plus
-16 (ED448), for which signing is MAY in that registry, and the pre-standard
-post-quantum algorithm 18 (MLDSA; for details, see §11).
+The **key-generation tool (`adnskeygen`, §9) generates algorithms 8
+(RSASHA256), 13 (ECDSAP256SHA256), 15 (ED25519), 16 (ED448), and 18
+(ML-DSA-44)**: the three marked RECOMMENDED for signing in the IANA DNSSEC
+Algorithm Numbers registry, plus Ed448 (MAY in that registry) and the
+pre-standard post-quantum algorithm 18 (see §11).
 ECDSA/EdDSA remain the natural choice for online signing (cheap public-key
 operations); RSASHA256 is supported primarily for precomputed offline
 signatures and interoperability with the large installed base of RSA-signed
@@ -732,50 +732,35 @@ and `.ds` files are public and use ordinary file creation.
 
 ## 10. Module architecture (`adns/` package)
 
-**Status: implemented (0.12.0).** The system was originally a single
-~2000-line `adns_server.py` module (plus the standalone `signzone.py`,
-`adnskeygen.py`, and the shared `dnssec_util.py`). Review.md §1.1 flagged the
-monolith; the shared-model extraction into `dnssec_util.py` was its first step,
-and the full split into the `adns/` package followed. This section describes
-the resulting architecture and records how the split was carried out, task by
-task — the per-task "**Status:** …" notes below are that history, not pending
-work.
+The system was originally a single ~2000-line `adns_server.py` module, plus
+the standalone `signzone.py` and `adnskeygen.py` scripts and a shared
+`dnssec_util.py`. In 0.12.0 it was split into the importable `adns/` package
+described here. The split was a pure internal reorganization (§10.4).
 
 ### 10.1 Packaging
 
-Packaging moved from `script-files` (which copied scripts verbatim into `bin/`,
-off `sys.path`) plus a single `py-modules` entry to a proper importable package
-with console-script entrypoints:
+`adns` is an importable package with console-script entrypoints (replacing
+the earlier `script-files`, which copied scripts verbatim into `bin/`, off
+`sys.path`):
 
 ```toml
 [project.scripts]
 adns-server = "adns.__main__:main"
 signzone = "adns.signer:main"
 adnskeygen = "adns.keygen:main"
+deleg-rdata = "adns.deleg_rdata:main"
 ```
 
-Deployment stays `pip install` into a venv (as guvnor already does); the
-single-file convenience was dropped. The console scripts are thin `main()`
-wrappers over the package.
+The console scripts are thin `main()` wrappers over the package, and each is
+also runnable as `python3 -m adns`, `python3 -m adns.signer`, and so on.
+Deployment is `pip install` into a venv. No top-level modules remain outside
+the package (`py-modules` is empty).
 
-**Status: Task 8 done.** `adns/__main__.py` is now the real entrypoint
-(`ServerContext`/`Preferences`/`process_args` from `adns.config`, `ZoneDict`
-from `adns.zone`, `init_logging` from `adns.log`, `setup_server`/
-`run_event_loop` from `adns.server`), and `adns_server.py` — the legacy
-top-level module it used to shim through — is deleted. `pyproject.toml`
-installs `adns` as a package and registers the `adns-server =
-"adns.__main__:main"` console script; it still kept `dnssec_util`, `signzone`,
-and `adnskeygen` as top-level `py-modules` at that point (still consumed by
-`signzone.py`/`adnskeygen.py`, which had not yet moved into the package).
-`script-files` is gone. The package version (`adns.__version__`) is `0.12.0`.
-
-**Status: Task 9 done.** `signzone.py` and `adnskeygen.py` moved into the
-package verbatim as `adns/signer.py` and `adns/keygen.py`, and `dnssec_util.py`
-is deleted outright (not merely deprecated — its consumers, the signer and
-keygen, now import `adns.zone`/`adns.crypto`/`adns.constants` directly).
-`pyproject.toml`'s `py-modules` is now empty; `[project.scripts]` adds
-`signzone = "adns.signer:main"` and `adnskeygen = "adns.keygen:main"` alongside
-`adns-server`. No top-level modules remain outside the `adns/` package.
+`PROGNAME` (`adns/config.py`) is the literal `"adns-server"`, not
+`os.path.basename(sys.argv[0])`. Under `python3 -m adns`, `sys.argv[0]` is the
+path to `__main__.py`, which would otherwise leak into the `--version`/`-h`
+banners, the startup log line, the `/tmp/{PROGNAME}.pid` fallback path, and
+`syslog.openlog()`.
 
 ### 10.2 Module layout (`adns/` package)
 
@@ -785,121 +770,32 @@ keygen, now import `adns.zone`/`adns.crypto`/`adns.constants` directly).
 | `adns/__init__.py` | `__version__`, package exports |
 | `adns/constants.py` | `RRtype`, `AUTH_IN_PARENT_RRTYPES`, `EdnsFlag`, `EDECode`; leaf, imports nothing internal |
 | `adns/zone.py` | `Zone`, `ZoneDict`, `HashableRRset`, ENT synthesis, NSEC/NSEC3 name+hash helpers, all three record-builders, `zone_from_file`, predecessor/successor helpers |
-| `adns/crypto.py` | `sign_rrset` + signature cache, `load_private_key`, `key_basename` |
-| `adns/response.py` | `DNSquery`, `DNSresponse` + the 4 mixins |
+| `adns/crypto.py` | `sign_rrset` + signature cache, `mldsa_rrsig_rdata`, `load_private_key`, `key_basename` |
+| `adns/response.py` | `DNSquery`, `DNSresponse` + the 4 mixins (§10.3) |
 | `adns/config.py` | `Preferences`, `ServerContext`, YAML/zone/CLI-arg functions |
 | `adns/server.py` | sockets, event loop, worker pool, daemon/privdrop/pidfile, signals |
 | `adns/__main__.py` | `main()` glue |
-| `adns/signer.py` | offline signer (moved from the former top-level `signzone.py`) |
-| `adns/keygen.py` | key generator (moved from the former top-level `adnskeygen.py`) |
+| `adns/signer.py` | offline signer (§8) |
+| `adns/keygen.py` | key generator (§9) |
 | `adns/deleg.py` | DelegInfo (draft-ietf-deleg §3) wire codec: key registry, SvcParam-style encode/decode, §3.4/§3.5 validators, RR-line and octet-breakdown formatters; imports `constants` only, I/O-free |
 | `adns/deleg_rdata.py` | thin CLI front end over `adns/deleg.py` (the `deleg-rdata` console script) |
 
 All three NSEC/NSEC3 record-builders (`make_nsec_rrset`, `make_nsec3_rrset`,
-`make_nsec3_rrset_minimal`) live in `adns/zone.py`, alongside the other
-zone/DNSSEC data-model code that the former `dnssec_util.py` used to hold, plus
-`ZoneDict` and `HashableRRset` (absorbed from `adns_server.py`);
-`adns/crypto.py` is narrowly scoped to signing (`sign_rrset` + its cache) and
-private-key loading (`load_private_key`, `key_basename`).
+`make_nsec3_rrset_minimal`) live in `adns/zone.py`, with the rest of the
+zone/DNSSEC data model. `adns/crypto.py` is narrowly scoped to signing
+(`sign_rrset` and its cache, the ML-DSA RRSIG builder) and private-key loading.
 
-**Status: `adns/log.py` done.** The logging singleton (`init_logging`,
-`log_message`, `log_fatal`, `RateLimitedLog`, plus the `_LOG_LOCK`/
-`_LOG_DAEMON`/`_LOG_PRI` module state) moved out of `adns_server.py` into
-`adns/log.py`, verbatim. It is the bottom leaf of the import DAG — it imports
-nothing internal — so it sits below `constants` and everything else can
-depend on it, including the code that will land in `adns/response.py` next.
-
-**Status: `adns/zone.py` done.** The former `dnssec_util.py`'s content (except
-`load_private_key`/`key_basename`, which were Task 4's) landed in
-`adns/zone.py`, verbatim, along with `ZoneDict`/`HashableRRset`/
-`make_nsec3_rrset_minimal` moved out of `adns_server.py`.
-
-**Status: `adns/crypto.py` done.** `sign_rrset` (plus its four cache/signing
-constants, `RRSIG_INCEPTION_OFFSET`/`RRSIG_LIFETIME`/`CACHE_SIZE`/
-`CACHE_TTL`) moved out of `adns_server.py`, and `load_private_key`/
-`key_basename` moved out of the former `dnssec_util.py`, into `adns/crypto.py`,
-verbatim.
-
-**Status: `dnssec_util.py` retired (Task 9).** After Task 4 it was a thin
-re-export shim (`load_private_key`/`key_basename` re-exported from
-`adns.crypto`, everything else re-exported from `adns.zone`), kept only so the
-still-top-level `signzone.py`/`adnskeygen.py` and their tests kept working.
-Task 9 moved both of those consumers into the package and repointed their
-imports directly at `adns.zone`/`adns.crypto`/`adns.constants`, so the shim had
-no remaining callers and was deleted outright (`git rm dnssec_util.py`); it is
-not merely deprecated, it no longer exists.
-
-Import DAG (acyclic, low to high): `log → constants → zone → crypto →
-response → config → server → __main__`. `adns/signer.py` depends on `zone`,
-`crypto`, and `constants`; `adns/keygen.py` depends on `constants` (or nothing
-internal). `adns/deleg.py` depends on `constants` only, and
-`adns/deleg_rdata.py` on `adns/deleg.py` and `__version__` — a self-contained
-`constants → deleg → deleg_rdata` side branch that the server/response path
-does not import.
-
-**Status: `adns/config.py` done.** `Preferences`, `ServerContext`,
-`make_arg_parser`, `init_config`, `load_zones`, `make_single_zone`,
-`set_server_af`, `process_args`, and the `PROGNAME`/`CONFIG_DEFAULT`/
-`TCP_TIMEOUT`/`MAX_WORKERS` constants moved out of `adns_server.py` into
-`adns/config.py`, verbatim. It imports `__version__` from `adns` (not a local
-redefinition — `adns_server.py` keeps its own separate `__version__ = '0.11.1'`
-for now; Task 8 unifies the two), `ZoneDict`/`zone_from_file` from `adns.zone`,
-and `load_private_key` from `adns.crypto` directly (no `dnssec_util` shim
-hop). `adns_server.py` re-imports the full symbol set (plus `PROGNAME`) for
-backward compatibility, following the same re-export idiom as the
-`adns.constants`/`adns.zone` groups; `ServerContext`/`Preferences`/
-`process_args` are also used directly by the `__main__` block that still
-lives there. `adns_server.py`'s now-unused top-level imports (`argparse`,
-`yaml`, `dataclasses.dataclass`/`field`, `typing.Optional`, and the
-`dnssec_util.load_private_key` import) were removed.
-
-**Status: `PROGNAME` hardcoded (Task 9).** `PROGNAME` was originally
-`os.path.basename(sys.argv[0])`, computed once at import time. Under the
-canonical `python3 -m adns` invocation `sys.argv[0]` is the path to
-`__main__.py`, so `PROGNAME` leaked as `"__main__.py"` into `--version`/`-h`
-banners, the startup log line, the `/tmp/{PROGNAME}.pid` fallback path, and
-`syslog.openlog()`. Task 9 hardcoded it to the literal `"adns-server"` instead,
-giving a stable program name for both `-m adns` and the installed
-`adns-server` console script; `os`/`sys` remain used elsewhere in
-`adns/config.py` (`os.path.join`, `sys.exit`) so this did not orphan either
-import.
-
-**Status: `adns/server.py` done.** The runtime/networking layer —
-`handle_sigterm`/`install_signal_handlers`, the pidfile helpers
-(`get_pid_file`/`remove_pidfile`), daemonization (`close_inherited_fds`/
-`daemon`/`drop_privs`), the socket factories (`udp4socket`/`udp6socket`/
-`tcp4socket`/`tcp6socket`), the query path (`send_socket`/`recv_socket`/
-`handle_query`/`send_servfail`/`handle_connection_udp`/`handle_connection_tcp`),
-and the event loop (`setup_sockets`/`setup_server`/`spawn_worker`/
-`run_event_loop`) — moved out of `adns_server.py` into `adns/server.py`,
-verbatim (AST-diff-confirmed identical against the pre-move source for all 21
-functions). Logging was already extracted to `adns/log.py` in Task 5a, so
-`adns/server.py` imports `log_message`/`log_fatal`/`RateLimitedLog` from there
-rather than re-moving them; it also imports `sign_rrset` from `adns.crypto`
-(for the SIGHUP cache clear), `DNSquery`/`DNSresponse` from `adns.response`,
-`PROGNAME`/`init_config` from `adns.config`, and `__version__` from `adns`
-(for the startup log line) — no cycle, since none of those modules import
-`server`. `adns_server.py` is now an explicit-re-export compat module: it
-keeps the constants/zone/crypto/log/response/config re-export groups plus a
-new `adns.server` re-export group (all runtime callables, `# pylint:
-disable=unused-import`), and retains its `if __name__ == '__main__':` block
-unchanged. Its now-dead top-level imports (`pwd`, `grp`, `resource`,
-`syslog`, `struct`, `socket`, `atexit`, `select`, `threading`, `signal`,
-`time`, `random`, `binascii`, `traceback`, `dns.zone`, `dns.message`,
-`dns.rcode`) and the local `__version__ = '0.11.1'` were removed — the
-runtime region that referenced them moved to `adns/server.py`, and
-`adns/server.py` now owns the version log line via `adns.__version__`.
-Real `main()` wiring (unifying the version and retiring this shim) is
-deferred to Task 8.
-
-**Status: Task 8 done.** `adns_server.py` (the re-export shim described in
-the two paragraphs above) is deleted. The real `main()` now lives in
-`adns/__main__.py`, wired to the `adns-server` console script; the version
-comes solely from `adns.__version__` (`0.12.0`).
+Import layering (acyclic, low to high): `log`, `constants` → `zone` →
+`response` (which also imports `crypto`) → `config` → `server` → `__main__`.
+`crypto` imports nothing internal. `adns/signer.py` depends on `zone`,
+`crypto`, and `constants`; `adns/keygen.py` on `crypto`. `adns/deleg.py`
+depends on `constants` only, and `adns/deleg_rdata.py` on `adns/deleg.py` and
+`__version__`: a self-contained side branch that the server/response path does
+not import.
 
 ### 10.3 Decomposing `DNSresponse` with mixins
 
-`DNSresponse` is the dominant mass (~45 methods, ~970 lines) and its methods
+`DNSresponse` is the dominant mass (~47 methods, ~1,070 lines) and its methods
 form one cohesive request-handling algorithm that communicates entirely through
 shared `self.` state (`self.response`, `self.query`, `self.qname`,
 `self.edns_options`, …). The goal of the split was **testability and
@@ -920,7 +816,7 @@ class DNSresponse(DenialMixin, ReferralMixin, ResolveMixin, EdnsCookieMixin):
 
 | Mixin | Methods |
 |---|---|
-| `DenialMixin` | `nxdomain`, `nxdomain_nsec_online_compact`, `nxdomain_nsec_online`, `nxdomain_nsec3_online`, `nxdomain_nsec3_online_compact`, `nxdomain_nsec`, `nxdomain_nsec3`, `nodata`, `nodata_nsec_online`, `nodata_nsec3_online`, `nodata_nsec3_online_compact`, `nodata_nsec`, `nodata_nsec3`, `wildcard_no_closer_match`, `add_nsec_matching`, `add_nsec_online` — the §5.2 denial matrix (largest cluster) |
+| `DenialMixin` | `nxdomain`, `nxdomain_nsec_online_compact`, `nxdomain_nsec_online`, `covering_nsec`, `nxdomain_nsec3_online`, `nxdomain_nsec3_online_compact`, `nxdomain_nsec`, `nxdomain_nsec3`, `nodata`, `nodata_nsec_online`, `nodata_nsec3_online`, `nodata_nsec3_online_compact`, `nodata_nsec`, `nodata_nsec3`, `wildcard_no_closer_match`, `add_nsec_matching`, `add_nsec_online` — the §5.2 denial matrix (largest cluster) |
 | `ReferralMixin` | `do_referral`, `do_referral_traditional`, `do_referral_deleg`, `get_glue`, `add_new_delegation_only_ede`, `next_closer_name`, `occluded_nxdomain`, `occluded_nxdomain_nsec3` — referral + DELEG occlusion |
 | `ResolveMixin` | `process_any_metatype`, `find_rrtype`, `process_cname`, `process_dname`, `process_name`, `find_answer_in_zone`, `find_answer` — the name-resolution walk |
 | `EdnsCookieMixin` | `add_cookie_option`, `verify_server_cookie`, `calculate_server_cookie`, `process_cookie`, `do_edns_init`, `do_edns_final` — EDNS + cookies |
@@ -931,66 +827,24 @@ inherent to mixins. If a cluster later proves genuinely separable in state (a
 candidate: denial-of-existence), it can graduate to a collaborator object; the
 mixin split does not preclude that.
 
-**Status: `adns/response.py` done.** `DNSquery` and `DNSresponse` (split into
-`DenialMixin`/`ReferralMixin`/`ResolveMixin`/`EdnsCookieMixin` exactly per the
-table above, plus core plumbing on the `DNSresponse` class body) moved out of
-`adns_server.py`, verbatim, along with the three predicate helpers
-(`query_meta_type`, `compact_answer_ok`, `deleg_ext_ok`) and the
-cookie/message-size constants they and the moved methods depend on
+`adns/response.py` also holds the three predicate helpers (`query_meta_type`,
+`compact_answer_ok`, `deleg_ext_ok`) and the cookie/message-size constants
 (`METATYPE_MIN`/`MAX`, `COOKIE_TIMESTAMP_DRIFT`, `COOKIE_RECALCULATE_TIME`,
-`UDP_MAXSIZE_NOEDNS`, `TCP_MAXSIZE`). `adns_server.py` now imports
-`DNSquery`/`DNSresponse` from `adns.response` and re-exports them (plus
-`RRtype`/`AUTH_IN_PARENT_RRTYPES`, kept as a compatibility re-export for the
-same reason as the `adns.zone` symbols in the paragraph above).
+`UDP_MAXSIZE_NOEDNS`, `TCP_MAXSIZE`).
 
 ### 10.4 What did not change
 
-Wire behavior, config format, and the test suite's black-box assertions are
-identical across the split — it was a pure internal reorganization by itself.
-The direct-import (`ctx`) test modality's import paths changed to `adns.*` (e.g.
-`adns.response.DNSresponse`, `adns.zone.Zone`), in lockstep with each
-extraction task; the black-box modality (subprocess + real DNS queries) is
-unaffected in what it asserts, though its launch *mechanism* changed in Task 8
-(below).
+Wire behavior, config format, and the test suite's black-box assertions were
+identical across the split. The direct-import (`ctx`) test modality imports
+`adns.config`/`adns.zone`/`adns.response`/`adns.server` directly. The black-box
+modality launches the server as `python3 -m adns ...`, with `PYTHONPATH` set on
+the subprocess `env` so the child can resolve the `adns` package (the parent's
+`sys.path.insert` does not propagate to a child process).
 
-**Status: Task 8 done — the server-side split is complete.** `adns_server.py`
-is deleted; there is no longer a top-level compat shim. `adns/__main__.py` is
-the real entrypoint (`ServerContext`/`Preferences`/`process_args` from
-`adns.config`, `ZoneDict` from `adns.zone`, `init_logging` from `adns.log`,
-`setup_server`/`run_event_loop` from `adns.server`), wired to the
-`adns-server` console script via `[project.scripts]`. The direct-import test
-modality now imports `adns.config`/`adns.zone`/`adns.response`/`adns.server`
-directly rather than through the `adns_server` re-export aggregator (which no
-longer exists) — `test_zone_module.py`'s
-`test_adns_server_reexports_moved_symbols` was deleted along with it, since it
-only guarded that now-gone re-export surface. The black-box modality's launch
-mechanism (the earlier deferred note here) is resolved: `conftest.py` and
-`test_daemon.py` now launch the server as `python3 -m adns ...` instead of
-`python3 adns_server.py ...`, with `PYTHONPATH` set on the subprocess `env` so
-the child can resolve the `adns` package (the parent's `sys.path.insert` does
-not propagate to a child process). At this point (end of Task 8) `dnssec_util.py`
-and its consumers (`signzone.py`, `adnskeygen.py`) were unchanged and
-deliberately deferred to Task 9.
-
-**Status: Task 9 done — the signer/keygen move and shim retirement are
-complete.** `signzone.py` and `adnskeygen.py` moved into the package verbatim
-as `adns/signer.py` and `adns/keygen.py`, with their `dnssec_util` imports
-repointed to `adns.zone`/`adns.crypto`/`adns.constants`. `dnssec_util.py` had
-no remaining callers once that move landed, so it was deleted outright
-(`git rm dnssec_util.py`) rather than left as a shim. No top-level `.py`
-modules remain outside the `adns/` package; `pyproject.toml`'s `py-modules` is
-empty.
-
-**Version.** The split lands as `0.12.0` — a minor bump, not a patch. The
-internal reorganization is semver-invisible on its own, but the CLI surface
-does change: `adns_server.py`/`signzone.py`/`adnskeygen.py` become
-`adns-server`/`signzone`/`adnskeygen` console scripts (no `.py` suffix, per
-§10.1), and that packaging/CLI-surface change is what makes this a minor bump
-rather than a patch. `adns-server` (via `adns.__main__:main`) shipped in Task
-8; `signzone`/`adnskeygen` (via `adns.signer:main`/`adns.keygen:main`) shipped
-in Task 9, completing the console-script surface with no further version bump
-(per the Task 9 brief: the CLI-surface minor bump to `0.12.0` already covers
-this).
+The split landed as `0.12.0`, a minor bump rather than a patch: the internal
+reorganization is semver-invisible on its own, but the CLI surface changed, as
+`adns_server.py`/`signzone.py`/`adnskeygen.py` became the
+`adns-server`/`signzone`/`adnskeygen` console scripts.
 
 ---
 

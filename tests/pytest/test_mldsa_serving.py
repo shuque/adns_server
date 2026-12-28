@@ -3,9 +3,9 @@ Serving an offline pre-signed algorithm-18 (ML-DSA-44) zone under two EDNS
 ceilings: a large buffer that returns the full DNSKEY+RRSIG over UDP, and a
 capped buffer that truncates (TC=1) and is recovered over TCP.
 
-Online alg-18 signing does not exist yet (phase 3), so the zone is pre-signed
-offline and served statically. dns.dnssec.validate rejects alg 18, so RRSIGs
-are verified directly with cryptography's MLDSA44PublicKey.
+The zone is pre-signed offline and served statically (online alg-18 signing
+is covered by test_mldsa_online.py). dns.dnssec.validate rejects alg 18, so
+RRSIGs are verified directly with cryptography's MLDSA44PublicKey.
 
 Loopback caveat: lo0 has a 65536 MTU, so the OS never fragments on the wire.
 The large-buffer test validates that the SERVER emits the oversized UDP

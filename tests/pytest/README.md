@@ -32,28 +32,68 @@ startup failure.
 ## Layout
 
 - `conftest.py` — fixtures: a session-scoped server launched on an ephemeral
-  loopback port (`server`), a `query(...)` helper (DO/DE/CO flags, cookies,
-  TCP, 0x20 case randomization), and a cached `dnskey(zone)` trust anchor.
+  loopback port (`server`), a second instance with RFC 8482 minimal ANY
+  (`minimal_any_server`), alg-18 servers built at test time (`mldsa_servers`,
+  `mldsa_online_server`), a `query(...)` helper (DO/DE/CO flags, cookies, TCP,
+  0x20 case randomization), and a cached `dnskey(zone)` trust anchor.
 - `dnsutil.py` — assertion vocabulary: rcode/flags/section inspection,
   `validate_all()` (DNSSEC signature validation), NSEC/NSEC3 coverage and
   matching, type-bitmap and EDE helpers.
-- `test_zones/` — purpose-built minimal zones with online-signing keys, plus
-  `test.yaml`. Signatures are generated at runtime, so no pre-signed data is
-  checked in.
-- `test_deleg.py` — DELEG DE=1/DE=0 referral and occlusion matrix.
-- `test_zerox20.py` — 0x20 case-randomization and signature-cache regression.
-- `test_dnssec` / `test_nsec3.py` — denial-of-existence proofs.
+- `test_zones/` — purpose-built minimal zones, plus `test.yaml` and
+  `test-minimal-any.yaml`. Server-side signatures are generated at runtime, so
+  no pre-signed data is checked in.
+
+Server behavior (live server unless noted):
+
 - `test_basic.py` — positive answers, wildcards, ENT, NODATA/NXDOMAIN.
-- `test_edns.py` — EDNS/DE-flag echo, meta types, ANY.
+- `test_cname_dname.py` — CNAME, wildcard CNAME, and DNAME synthesis.
+- `test_edns.py` — EDNS/DE-flag echo, unknown version, meta types, ANY.
+- `test_tcp.py` — TCP framing and split-segment reassembly.
+- `test_zerox20.py` — 0x20 case randomization and signature-cache regression.
+- `test_nsec3.py` — NSEC3 denial-of-existence proofs.
+- `test_rfc4470.py` — RFC 4470 white lies (live server and direct import).
+- `test_length_limits.py` — NSEC owner/next names at the 63/255-octet limits.
+- `test_negative_ttl.py` — negative-response TTL per RFC 9077.
+- `test_deleg.py` — DELEG DE=1/DE=0 referral and occlusion matrix.
+- `test_wildcard_deleg.py` — delext §4.4 wildcard-DELEG rejection (unit).
+- `test_mldsa_serving.py` / `test_mldsa_online.py` — serving a pre-signed
+  ML-DSA-44 zone, and online ML-DSA-44 signing.
+- `test_error_handling.py` — worker exceptions give a logged SERVFAIL (direct
+  import, fault injection).
+- `test_daemon.py` — daemonization, pidfile, fd close, SIGTERM.
+- `test_zone_module.py` — `adns.zone` imports standalone.
+
+Tools (no server):
+
+- `test_signzone.py` — offline signer and key generator unit and round-trip
+  tests (`-m signer`).
+- `test_signzone_oracle.py` — BIND `dnssec-verify` and byte-determinism
+  checks; skipped where BIND is absent.
+- `test_deleg_rdata.py` — `deleg-rdata` / `adns.deleg` codec, including the
+  deleg-11 Appendix B test vectors.
 
 ## Test zones
+
+Served by the main test server (`test.yaml`):
 
 - `deleg.test` — NSEC + compact denial, DELEG enabled, DNSKEY-ADT set. Carries
   the sub1..sub7 delegation matrix (NS/DS/DELEG combinations).
 - `nsec3.test` — NSEC3, DELEG enabled. Has a DELEG-only cut (`degonly`).
 - `unsigned.test` — unsigned, DELEG enabled.
+- `whitelies.test` — NSEC, online signed, no compact denial (RFC 4470 white
+  lies). Includes ENTs and names at the 63/255-octet limits.
+
+Used by individual fixtures and tests:
+
+- `mldsa.test` — offline-signed at test time with a freshly generated alg-18
+  key, then served (`mldsa_servers`).
+- `mldsa-online.test` — online-signed with a freshly generated alg-18 key
+  (`mldsa_online_server`).
+- `signer-nsec.test`, `signer-nsec3.test`, `signer-2key.test`,
+  `signer-mldsa.test` — offline-signer inputs (single CSK, NSEC3, KSK/ZSK
+  pair, and alg 18; the alg-18 key is generated at test time).
 
 To regenerate a zone's key (if ever needed), see `adns/keygen.py` (installed as
-the `adnskeygen` console script, or run as `python3 -m adns.keygen`); the
-suite's keys live under `test_zones/<zone>/privkey.pem` with the matching
+the `adnskeygen` console script, or run as `python3 -m adns.keygen`). The
+server zones' keys live under `test_zones/<zone>/privkey.pem` with the matching
 DNSKEY in `dnskey.txt`.

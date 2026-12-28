@@ -43,9 +43,7 @@ Issues = "https://github.com/shuque/adns_server/issues"
 
 [tool.setuptools]
 packages = ["adns"]
-# No top-level legacy modules remain: dnssec_util.py, signzone.py, and
-# adnskeygen.py were retired in Task 9 (moved into the adns package, or
-# deleted); adns_server.py itself was retired in Task 8.
+# No top-level modules: everything lives in the adns package.
 py-modules = []
 
 [project.scripts]
