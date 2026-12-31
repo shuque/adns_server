@@ -1347,8 +1347,8 @@ def test_new_keydir_is_owner_only(tmp_path, permissive_umask):  # pylint: disabl
     assert (keydir.stat().st_mode & 0o777) == 0o700
 
 
-@pytest.mark.parametrize("suffix", [".pem", ".prepublish.pem", ".dnskey",
-                                    ".ds"])
+@pytest.mark.parametrize("suffix", [".pem", ".prepublish.pem", ".private",
+                                    ".prepublish.private", ".dnskey", ".ds"])
 def test_existing_key_file_not_overwritten(tmp_path, suffix):
     """Any existing file of the triple (or the other PEM variant) -- e.g. a
     keytag collision, or a file pre-planted in a shared directory -- is

@@ -16,6 +16,7 @@ if REPO_ROOT not in sys.path:
 
 import dns.dnssec    # noqa: E402
 import dns.name      # noqa: E402
+import dns.rdata     # noqa: E402
 import dns.rrset     # noqa: E402
 
 import adns.crypto   # noqa: E402
@@ -324,3 +325,73 @@ def test_check_key_matches_dnskey_rejects_pem_key_for_composite_dnskey():
     with pytest.raises(ValueError):
         adns.crypto.check_key_matches_dnskey(
             ec.generate_private_key(ec.SECP384R1()), _dnskey_for(key, 238))
+
+
+# ---------------------------------------------------------------------------
+# adnskeygen -a 238/239 and .private output
+# ---------------------------------------------------------------------------
+
+GENKEY = [sys.executable, "-m", "adns.keygen"]
+
+
+@pytest.mark.parametrize("alg", [238, 239])
+def test_adnskeygen_composite_writes_private(tmp_path, alg):
+    keydir = tmp_path / "keys"
+    result = subprocess.run(
+        GENKEY + ["comp.test", "-a", str(alg), "-f", "257",
+                  "-K", str(keydir)],
+        capture_output=True, text=True, check=True, env=SUBPROCESS_ENV)
+    privs = list(keydir.glob(f"comp.test+{alg}+*.private"))
+    assert len(privs) == 1, result.stdout
+    assert not list(keydir.glob("*.pem"))
+    base = privs[0].name[:-len(".private")]
+    dnskey_path = keydir / (base + ".dnskey")
+    assert dnskey_path.exists()
+    assert (keydir / (base + ".ds")).exists()
+    assert (privs[0].stat().st_mode & 0o777) == 0o600
+    assert privs[0].read_text().startswith(
+        f"Private-key-format: v1.3\nAlgorithm: {alg} (")
+    key = adns.crypto.load_private_key(str(privs[0]))
+    assert isinstance(key, CompositePrivateKey)
+    rdata = dnskey_path.read_text().split("DNSKEY", 1)[1].split(None, 3)[3]
+    assert base64.b64decode("".join(rdata.split())) == \
+        key.public_key().public_bytes_raw()
+    assert int(base.rsplit("+", 1)[1]) == dns.dnssec.key_id(
+        dns.rdata.from_text("IN", "DNSKEY", f"257 3 {alg} {rdata}"))
+    assert "PrivateKey:" not in result.stdout
+
+
+def test_adnskeygen_composite_prepublish_writes_prepublish_private(tmp_path):
+    keydir = tmp_path / "keys"
+    subprocess.run(
+        GENKEY + ["comp.test", "-a", "239", "-f", "256", "-K", str(keydir),
+                  "--prepublish"],
+        capture_output=True, text=True, check=True, env=SUBPROCESS_ENV)
+    assert len(list(keydir.glob("*.prepublish.private"))) == 1
+    assert [p.name for p in keydir.glob("*.private")
+            if not p.name.endswith(".prepublish.private")] == []
+
+
+def test_adnskeygen_composite_without_keydir_prints_private_key():
+    result = subprocess.run(
+        GENKEY + ["comp.test", "-a", "238"],
+        capture_output=True, text=True, check=True, env=SUBPROCESS_ENV)
+    assert ("### Private Key file contents:\n"
+            "Private-key-format: v1.3\n") in result.stdout
+    assert "Algorithm: 238 (MLDSA44-ECDSAP384SHA384)" in result.stdout
+
+
+def test_write_key_triple_composite_refuses_existing_pem(tmp_path):
+    import adns.keygen    # pylint: disable=import-outside-toplevel
+    zone = dns.name.from_text("comp.test")
+    priv, pub = adns.keygen.generate_key(238)
+    rdata = adns.keygen.dnskey_rdata_for(pub, 238, 257)
+    keytag = dns.dnssec.key_id(rdata)
+    rrset = adns.keygen.build_dnskey_rrset(zone, rdata)
+    basename = adns.crypto.key_basename("comp.test", 238, keytag)
+    existing = tmp_path / (basename + ".pem")
+    existing.write_text("existing\n")
+    with pytest.raises(FileExistsError):
+        adns.keygen.write_key_triple(str(tmp_path), zone, 238, keytag, priv,
+                                     rrset, None)
+    assert [p.name for p in tmp_path.iterdir()] == [existing.name]

@@ -24,7 +24,8 @@ from cryptography.hazmat.primitives.asymmetric import ed448
 from cryptography.hazmat.primitives.asymmetric import rsa
 from dns.rdtypes.dnskeybase import SEP
 
-from adns.crypto import key_basename
+from adns.composite import COMPOSITE_ALGS, CompositePrivateKey
+from adns.crypto import HAND_SIGNED_ALGS, key_basename
 
 
 ECDSA_CURVES = {13: ec.SECP256R1(), 14: ec.SECP384R1()}
@@ -34,6 +35,8 @@ RSA_PUBLIC_EXPONENT = 65537
 PROTOCOL = 3
 TTL = 7200
 ALG_MLDSA44 = 18
+PRIVATE_KEY_SUFFIXES = (".pem", ".prepublish.pem", ".private",
+                        ".prepublish.private")
 
 
 def process_arguments():
@@ -43,11 +46,13 @@ def process_arguments():
     parser.add_argument("zone", help="DNS zone name")
     parser.add_argument("-a", type=int, dest='algorithm', metavar='N',
                         default=13,
-                        choices=[8, 13, 14, 15, 16, 18],
+                        choices=[8, 13, 14, 15, 16, 18, 238, 239],
                         help="DNSSEC algorithm number: 8 (RSASHA256), "
                              "13 (ECDSAP256SHA256), 14 (ECDSAP384SHA384), "
                              "15 (ED25519), "
-                             "16 (ED448), 18 (MLDSA44) (default: %(default)d)")
+                             "16 (ED448), 18 (MLDSA44), "
+                             "238 (MLDSA44-ECDSAP384SHA384), "
+                             "239 (MLDSA44-ED448) (default: %(default)d)")
     parser.add_argument("-b", "--bits", type=int, metavar='N',
                         default=RSA_BITS_DEFAULT,
                         help="RSA key size in bits for algorithm 8; ignored "
@@ -57,13 +62,14 @@ def process_arguments():
                         default=257,
                         help="Value of DNSKEY flags field (default: %(default)d)")
     parser.add_argument("-K", "--keydir", metavar='DIR', default=None,
-                        help="write keytag-named .pem/.dnskey/.ds triple here "
-                             "(the private key is then not printed)")
+                        help="write keytag-named private key (.pem; .private "
+                             "for 238/239), .dnskey and .ds files here (the "
+                             "private key is then not printed)")
     parser.add_argument("--prepublish", action="store_true",
-                        help="write the private key as .prepublish.pem so the "
+                        help="write the private key as .prepublish.pem "
+                             "(.prepublish.private for 238/239) so the "
                              "DNSKEY can be pre-published while signzone "
-                             "ignores it until it is renamed to .pem (requires "
-                             "-K)")
+                             "ignores it until it is renamed (requires -K)")
     return parser.parse_args()
 
 
@@ -87,6 +93,8 @@ def generate_key(algorithm, bits=RSA_BITS_DEFAULT):
         private_key = ed25519.Ed25519PrivateKey.generate()
     elif algorithm == 16:
         private_key = ed448.Ed448PrivateKey.generate()
+    elif algorithm in COMPOSITE_ALGS:
+        private_key = CompositePrivateKey.generate(algorithm)
     elif algorithm == ALG_MLDSA44:
         # Imported lazily: the mldsa module requires a recent cryptography
         # (bundled OpenSSL with ML-DSA), newer than the package floor, so a
@@ -110,17 +118,30 @@ def pem_data_for_private_key(key):
     return serialized_private.decode()
 
 
+def private_key_data(key):
+    """Text of the private key file: v1.3 .private text or PEM PKCS8"""
+    if isinstance(key, CompositePrivateKey):
+        return key.private_key_text()
+    return pem_data_for_private_key(key)
+
+
+def private_key_suffix(algorithm, prepublish=False):
+    """File suffix for the private key: .private for composite, else .pem"""
+    ext = ".private" if algorithm in COMPOSITE_ALGS else ".pem"
+    return ".prepublish" + ext if prepublish else ext
+
+
 def dnskey_rdata_for(public_key, algorithm, flags, protocol=PROTOCOL):
     """
     Build the DNSKEY rdata for a public key.
 
     dnspython 2.7.0's dns.dnssec.make_dnskey() cannot serialize an ML-DSA
-    (algorithm 18) public key, so for alg 18 we assemble the DNSKEY from
+    (algorithm 18) or composite (238/239) public key, so for those we assemble the DNSKEY from
     presentation text instead -- '<flags> <protocol> <algorithm> <base64 key>',
     the FIPS 204 raw public key. dns.dnssec.key_id() and make_ds() operate on
     the resulting rdata unchanged.
     """
-    if algorithm == ALG_MLDSA44:
+    if algorithm in HAND_SIGNED_ALGS:
         pubkey_b64 = base64.b64encode(public_key.public_bytes_raw()).decode()
         return dns.rdata.from_text(
             dns.rdataclass.IN, dns.rdatatype.DNSKEY,
@@ -158,7 +179,7 @@ def write_private_key_file(path, data):
 def write_key_triple(keydir, zone, algorithm, keytag, private_key,  # pylint: disable=too-many-positional-arguments
                      dnskey_rrset, ds_rr, prepublish=False):
     """
-    Write <basename>.pem/.dnskey into keydir, plus <basename>.ds when ds_rr is
+    Write <basename>.pem/.dnskey (.private for composite algs 238/239) into keydir, plus <basename>.ds when ds_rr is
     not None. zone is a dns.name.Name.
 
     The .ds file is written only for SEP keys (KSK/CSK); a ZSK is passed
@@ -166,29 +187,32 @@ def write_key_triple(keydir, zone, algorithm, keytag, private_key,  # pylint: di
     common operator practice.
 
     When prepublish is true the private key is written as
-    <basename>.prepublish.pem instead of <basename>.pem, so signzone's
+    <basename>.prepublish.pem (.prepublish.private) instead of <basename>.pem
+    (.private), so signzone's
     exact-match key discovery ignores it (the DNSKEY is published but not used
     to sign) until an operator activates it by renaming to <basename>.pem. The
     .dnskey and .ds companions are written unchanged.
 
     Nothing is overwritten: if any file of the triple, or the other private
-    key variant (.pem / .prepublish.pem), already exists -- in practice a
+    key variant (.pem, .prepublish.pem, .private, .prepublish.private, for any
+    algorithm), already exists -- in practice a
     keytag collision with an existing key -- FileExistsError is raised before
     anything is written. The private key file is created 0600 (see
     write_private_key_file); a keydir created here is made 0700.
     """
     os.makedirs(keydir, mode=0o700, exist_ok=True)
     basename = key_basename(zone.to_text().rstrip('.'), algorithm, keytag)
-    pem_suffix = ".prepublish.pem" if prepublish else ".pem"
-    pem_path = os.path.join(keydir, basename + pem_suffix)
+    key_path = os.path.join(keydir,
+                            basename + private_key_suffix(algorithm,
+                                                          prepublish))
     dnskey_path = os.path.join(keydir, basename + ".dnskey")
     ds_path = os.path.join(keydir, basename + ".ds")
-    for suffix in (".pem", ".prepublish.pem", ".dnskey", ".ds"):
+    for suffix in PRIVATE_KEY_SUFFIXES + (".dnskey", ".ds"):
         path = os.path.join(keydir, basename + suffix)
         if os.path.lexists(path):
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST),
                                   path)
-    write_private_key_file(pem_path, pem_data_for_private_key(private_key))
+    write_private_key_file(key_path, private_key_data(private_key))
     with open(dnskey_path, "w", encoding="utf-8") as f:
         f.write(dnskey_rrset.to_text() + "\n")
     if ds_rr is not None:
@@ -201,7 +225,7 @@ def main():
     """
     CLI entry point.
 
-    Without -K the private key PEM is printed to stdout (the only place it
+    Without -K the private key (PEM, or v1.3 text for 238/239) is printed to stdout (the only place it
     goes). With -K it is written owner-only to the keydir and not printed, so
     it doesn't end up in terminal scrollback or captured logs; the files are
     written before anything is printed, so a collision exits with no output.
@@ -241,7 +265,7 @@ def main():
                 "to generate a new key.") from exc
     else:
         print("### Private Key file contents:")
-        print(pem_data_for_private_key(private_key))
+        print(private_key_data(private_key))
 
     print("### DNSKEY RDATA:")
     print(dnskey_rdata)
@@ -257,9 +281,10 @@ def main():
         print(ds)
 
     if basename is not None:
-        pem_suffix = "prepublish.pem" if config.prepublish else "pem"
-        files = f"{{{pem_suffix},dnskey,ds}}" if ds is not None \
-            else f"{{{pem_suffix},dnskey}}"
+        key_suffix = private_key_suffix(config.algorithm,
+                                        config.prepublish)[1:]
+        files = f"{{{key_suffix},dnskey,ds}}" if ds is not None \
+            else f"{{{key_suffix},dnskey}}"
         print('')
         print(f"### Wrote key files: {basename}.{files}")
 
