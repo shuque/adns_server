@@ -165,7 +165,11 @@ def load_private_key(keyfile):
     """
     with open(keyfile, 'rb') as fkeyfile:
         data = fkeyfile.read()
-    data_stripped = data.lstrip(b"\xef\xbb\xbf \t\r\n")
+    data_stripped = data
+    # Skip a UTF-8 byte order mark (U+FEFF), which some editors prepend.
+    if data_stripped.startswith(b"\xef\xbb\xbf"):
+        data_stripped = data_stripped[3:]
+    data_stripped = data_stripped.lstrip(b" \t\r\n")
     if data_stripped.startswith(b"Private-key-format:"):
         try:
             text = data_stripped.decode("ascii")

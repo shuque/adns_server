@@ -910,7 +910,10 @@ for the parts dnspython does not support, while reusing every dnspython helper
 that *is* algorithm-agnostic. Three helpers turn out to work unchanged for alg 18 —
 `dns.dnssec.key_id()` (keytag) and `dns.dnssec.make_ds()` (DS digest), which
 operate on the DNSKEY RDATA opaquely, and PKCS8 PEM key loading via
-`crypto.load_private_key()`.
+`crypto.load_private_key()`. Signing for the algorithms dnspython cannot sign
+(18, 238, 239) also relies on one **private** dnspython helper,
+`dns.dnssec._make_rrsig_signature_data()`, which builds the RFC 4034 data to be
+signed; §11.3 describes how that dependency is guarded.
 
 Because `mldsa` needs a much newer `cryptography` than the project's floor
 (`cryptography>=43.0.0`), it is imported **lazily**, inside the alg-18 branch,
