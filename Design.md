@@ -30,8 +30,9 @@ The package comprises three programs over one shared library, all inside the
 |---|---|
 | `adns/server.py` (+ `adns/__main__.py`) | The authoritative server: loads zones, answers queries, signs online. |
 | `adns/signer.py` | Offline DNSSEC signer: strip-and-re-sign a zone to a `.signed` file. |
-| `adns/keygen.py` | DNSSEC key generator: emits keytag-named PEM / DNSKEY / DS files. |
+| `adns/keygen.py` | DNSSEC key generator: emits keytag-named private key (PEM, or `.private` for 238/239) / DNSKEY / DS files. |
 | `adns/zone.py` | Shared model: the `Zone` subclass, NSEC/NSEC3 helpers, `RRtype`. |
+| `adns/composite.py` | Composite ML-DSA keys (algorithms 238/239, §12): the key class, the `.private` format, signing and verification. |
 
 **What the server does:** serves zones in master-file format; supports unsigned
 zones, pre-signed zones (NSEC and NSEC3), and online (dynamic) signing with a
@@ -210,8 +211,10 @@ served.
    the apex NSEC3PARAM (enforcing a single-NSEC3PARAM rule); the presence or
    absence of that record is the NSEC3-vs-NSEC switch, data-driven with no
    separate flag.
-3. If `dynamic_signing: true`, the private key is loaded and `init_key()`
-   records it plus the signing DNSKEY and its keytag; `compact_denial` is read.
+3. If `dynamic_signing: true`, the private key is loaded (PEM or `.private`,
+   by content; §12.3) and `init_key()` records it plus the signing DNSKEY and
+   its keytag, after checking a composite key against that DNSKEY (§12.5); a
+   load or mismatch error fails the zone load. `compact_denial` is read.
 4. `reject_wildcard_deleg()` enforces delext §4.4 (no Delegation Types at a
    wildcard owner) at load time — the same invariant the signer enforces.
 5. Per-zone serving flags (`udp_truncate_all`, `require_server_cookie`) are
@@ -286,8 +289,10 @@ live in **DELEG.md**.
 
 When a zone has `dynamic_signing: true`, RRsets are signed on demand as
 responses are built. `sign_rrset(zone, h_rrset)`, defined in `adns/crypto.py`,
-wraps `dns.dnssec.sign` with inception/expiration derived from the current
-time (`RRSIG_INCEPTION_OFFSET`, `RRSIG_LIFETIME`) and returns an RRSIG RRset.
+wraps `dns.dnssec.sign` (or, for algorithms 18, 238 and 239, which dnspython
+cannot sign, the hand-built RRSIG path of §11.3) with inception/expiration
+derived from the current time (`RRSIG_INCEPTION_OFFSET`, `RRSIG_LIFETIME`) and
+returns an RRSIG RRset.
 
 It is wrapped in a `cachetools.TTLCache` (keyed by zone + `HashableRRset`, §2.3)
 because the same RRset is frequently re-signed across queries, and public-key
@@ -520,10 +525,12 @@ delegation would.
 
 The **key-generation tool (`adnskeygen`, §9) generates algorithms 8
 (RSASHA256), 13 (ECDSAP256SHA256), 14 (ECDSAP384SHA384), 15 (ED25519), 16
-(ED448), and 18 (ML-DSA-44)**: the three marked RECOMMENDED for signing in the
-IANA DNSSEC Algorithm Numbers registry, plus ECDSA P-384 and Ed448 (MAY in that
-registry) and the
-pre-standard post-quantum algorithm 18 (see §11).
+(ED448), 18 (ML-DSA-44), 238 (MLDSA44-ECDSAP384SHA384), and 239
+(MLDSA44-ED448)**: the three marked RECOMMENDED for signing in the IANA DNSSEC
+Algorithm Numbers registry, plus ECDSA P-384 and Ed448 (MAY in that registry),
+the pre-standard post-quantum algorithm 18 (see §11), and the two composite
+ML-DSA-44 + classical algorithms of draft-huque-dnsop-composite-mldsa, on
+squatted experimental code points (see §12).
 ECDSA/EdDSA remain the natural choice for online signing (cheap public-key
 operations); RSASHA256 is supported primarily for precomputed offline
 signatures and interoperability with the large installed base of RSA-signed
@@ -533,11 +540,12 @@ stay under the common Internet path-MTU and avoid fragmentation/TCP retry).
 
 **Serving and online signing impose no algorithm allowlist.** The serving path
 emits DNSKEY/RRSIG/NSEC(3) rdata opaquely, and online signing delegates hash
-selection to `dns.dnssec.sign()` via the DNSKEY's algorithm. So any signature
-algorithm whose keys or precomputed signatures are present and supported by the
-underlying dnspython and `cryptography` packages will be served (and, if a
-matching private key is configured, online-signed) correctly — independent of
-`adnskeygen`'s narrower generation set.
+selection to `dns.dnssec.sign()` via the DNSKEY's algorithm (algorithms 18, 238
+and 239, which it cannot sign, take the hand-built path of §11.3). So any
+signature algorithm whose keys or precomputed signatures are present and
+supported by the underlying dnspython and `cryptography` packages will be served
+(and, if a matching private key is configured, online-signed) correctly —
+independent of `adnskeygen`'s narrower generation set.
 
 ---
 
@@ -631,7 +639,7 @@ success so a failed run leaves no partial output and never overwrites the input.
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `-K, --keydir DIR` | directory of keytag-named PEM private keys | `.` |
+| `-K, --keydir DIR` | directory of keytag-named private keys (`.pem`, or `.private` for 238/239) | `.` |
 | `-o, --output FILE` | output file (`-` = stdout) | `<zonefile>.signed` |
 | `-e, --expiration T` | RRSIG expiration | `+30d` |
 | `-i, --inception T` | RRSIG inception | `-1h` |
@@ -643,22 +651,31 @@ Time syntax accepts bare seconds, `s/m/h/d/w/y` suffixes, signed relative forms
 (`+30d`, `-1h`), and a 14-digit absolute `YYYYMMDDHHMMSS` (BIND-compatible).
 
 **Key discovery.** DNSKEYs come from the zonefile. For each, the signer computes
-the keytag and loads `<keydir>/<zone>+<alg>+<keytag>.pem` by **exact** filename
-(not a `*.pem` glob), so differently-suffixed PEM files (e.g. `.prepublish.pem`)
-are deliberately ignored. A DNSKEY with no matching PEM is **publish-only** (kept
-in the RRset, not used to sign); no PEM for *any* DNSKEY is a hard error. This
-publish-only rule enables key rollover.
+the keytag and looks for `<keydir>/<zone>+<alg>+<keytag>.pem` and
+`<keydir>/<zone>+<alg>+<keytag>.private` by **exact** filename (not a glob), so
+differently-suffixed files (e.g. `.prepublish.pem`, `.prepublish.private`) are
+deliberately ignored. Whichever one exists is loaded with
+`crypto.load_private_key()`, which picks PEM or the composite `.private` format
+by content (§12.3). If both exist for one DNSKEY, the run fails with an error
+naming both files: ambiguous key material is never resolved silently. Each
+loaded key is checked against its DNSKEY (`crypto.check_key_matches_dnskey()`,
+§12.5), so a composite key of the wrong algorithm or public key, or a
+non-composite key for a composite DNSKEY, is a hard error rather than a zone of
+bad signatures. A DNSKEY with no matching private key is **publish-only** (kept
+in the RRset, not used to sign); no private key for *any* DNSKEY is a hard
+error. This publish-only rule enables key rollover.
 
 **Key classification and roles** (SEP bit, `dns.rdtypes.dnskeybase.SEP`):
 - **CSK** (single SEP key, no separate ZSK) signs everything.
 - **KSK + ZSK:** the KSK signs only the DNSKEY RRset; the ZSK signs everything
   else.
-- Invariant: sign the DNSKEY RRset with every SEP key that has a PEM; sign
-  everything else with every non-SEP key that has a PEM (a CSK counts as both).
+- Invariant: sign the DNSKEY RRset with every SEP key that has a private key;
+  sign everything else with every non-SEP key that has a private key (a CSK
+  counts as both).
 
 This makes multi-key rollover possible: two ZSKs where one is publish-only
-is a pre-publish ZSK roll; two KSKs both with PEMs is a double-signature KSK
-roll.
+is a pre-publish ZSK roll; two KSKs both with private keys is a
+double-signature KSK roll.
 
 **Signing pipeline.** Strip all existing RRSIG/NSEC/NSEC3 (retain DNSKEY and
 NSEC3PARAM); resolve one absolute RRSIG window (shared inception, per-RRSIG
@@ -701,21 +718,30 @@ in draft-huque-dnsop-multi-alg-rules.
 ## 9. Key generation (`adns/keygen.py`)
 
 `adns/keygen.py` (console script `adnskeygen`, `adns.keygen:main`; also
-runnable as `python3 -m adns.keygen`) generates an RSASHA256 (alg 8),
-ECDSA P-256 (alg 13), ECDSA P-384 (alg 14), Ed25519 (alg 15), Ed448 (alg 16), or ML-DSA-44 (alg 18)
-key and prints the DNSKEY RDATA/keytag, the DNSKEY RRset, and (for SEP keys)
-the DS. With `-K DIR` it writes the keytag-named triple the signer
-consumes: `<zone>+<alg>+<keytag>.{pem,dnskey}`, plus `.ds` **only for SEP keys**
+runnable as `python3 -m adns.keygen`) generates an RSASHA256 (alg 8), ECDSA
+P-256 (alg 13), ECDSA P-384 (alg 14), Ed25519 (alg 15), Ed448 (alg 16),
+ML-DSA-44 (alg 18), or composite MLDSA44-ECDSAP384SHA384 (alg 238) or
+MLDSA44-ED448 (alg 239) key and prints the DNSKEY RDATA/keytag, the DNSKEY
+RRset, and (for SEP keys) the DS. With `-K DIR` it writes the keytag-named
+files the signer consumes: `<zone>+<alg>+<keytag>.{pem,dnskey}` (`.private`
+instead of `.pem` for 238/239, §12.3), plus `.ds` **only for SEP keys**
 (KSK/CSK) — a plain ZSK gets no DS, matching common operator practice.
-`--prepublish` writes the private key as `.prepublish.pem` so the DNSKEY can be
-pre-published while the signer ignores it until it is activated by renaming to
-`.pem`.
+`--prepublish` writes the private key as `.prepublish.pem`
+(`.prepublish.private`) so the DNSKEY can be pre-published while the signer
+ignores it until it is activated by renaming to `.pem` (`.private`).
 
-**Private key handling (0.17.2).** Without `-K`, the private PEM is printed to
-stdout; that is its only copy. With `-K`, it is written only to the keydir and
-not printed, so it doesn't land in terminal scrollback or captured logs. The
-files are written before anything is printed, so a failed write produces no
-output. The PEM (unencrypted PKCS8) is created with
+Composite keys come from `CompositePrivateKey.generate()` (§12.2), which always
+makes a fresh ML-DSA seed and a fresh classical key; there is no option to
+build a composite from an existing alg 13/14/16/18 key. Their DNSKEY is built
+from presentation text, as for alg 18 (§11.2), and the private key is written
+as `.private` text rather than PEM. Every other algorithm keeps PKCS8 PEM.
+
+**Private key handling (0.17.2).** Without `-K`, the private key (PEM, or the
+`.private` text for 238/239) is printed to stdout; that is its only copy. With
+`-K`, it is written only to the keydir and not printed, so it doesn't land in
+terminal scrollback or captured logs. The files are written before anything is
+printed, so a failed write produces no output. The private key file
+(unencrypted PKCS8 PEM, or `.private` text) is created with
 `os.open(path, O_WRONLY|O_CREAT|O_EXCL, 0o600)`, so its mode is set by
 open(2) itself, before any secret byte is written. Previously it was created
 with the umask-derived mode, written, and then chmod'ed 0600. That left a
@@ -723,7 +749,8 @@ window in which another local user could open it, and a later chmod does not
 revoke an already-open descriptor. `O_EXCL` also refuses an existing file or
 symlink at the path, so a file pre-planted in a shared directory isn't written
 into. Before writing, `write_key_triple` checks that none of
-`.pem`/`.prepublish.pem`/`.dnskey`/`.ds` exists for the basename, and raises
+`.pem`/`.prepublish.pem`/`.private`/`.prepublish.private`/`.dnskey`/`.ds`
+exists for the basename, whatever the key's algorithm, and raises
 `FileExistsError` if one does. In practice that means a keytag collision with
 an existing key, which used to be silently overwritten. The CLI reports it and
 asks for a rerun. A keydir created by `adnskeygen` is made 0700. The `.dnskey`
@@ -771,7 +798,8 @@ banners, the startup log line, the `/tmp/{PROGNAME}.pid` fallback path, and
 | `adns/__init__.py` | `__version__`, package exports |
 | `adns/constants.py` | `RRtype`, `AUTH_IN_PARENT_RRTYPES`, `EdnsFlag`, `EDECode`; leaf, imports nothing internal |
 | `adns/zone.py` | `Zone`, `ZoneDict`, `HashableRRset`, ENT synthesis, NSEC/NSEC3 name+hash helpers, all three record-builders, `zone_from_file`, predecessor/successor helpers |
-| `adns/crypto.py` | `sign_rrset` + signature cache, `mldsa_rrsig_rdata`, `load_private_key`, `key_basename` |
+| `adns/composite.py` | composite ML-DSA keys (§12): `PARAMS`, `COMPOSITE_ALGS`, `CompositePrivateKey` (generate, `.private` text, sign), `CompositePublicKey`, `composite_verify`; leaf, imports nothing internal, imports `mldsa` lazily |
+| `adns/crypto.py` | `sign_rrset` + signature cache, `HAND_SIGNED_ALGS` + `hand_rrsig_rdata`/`hand_sign_function`/`rrsig_signing_data` (hand-built RRSIGs for 18/238/239, §11.3), `load_private_key` (PEM or `.private`, dispatched on content), `check_key_matches_dnskey`, `key_basename` |
 | `adns/response.py` | `DNSquery`, `DNSresponse` + the 4 mixins (§10.3) |
 | `adns/config.py` | `Preferences`, `ServerContext`, YAML/zone/CLI-arg functions |
 | `adns/server.py` | sockets, event loop, worker pool, daemon/privdrop/pidfile, signals |
@@ -784,12 +812,16 @@ banners, the startup log line, the `/tmp/{PROGNAME}.pid` fallback path, and
 All three NSEC/NSEC3 record-builders (`make_nsec_rrset`, `make_nsec3_rrset`,
 `make_nsec3_rrset_minimal`) live in `adns/zone.py`, with the rest of the
 zone/DNSSEC data model. `adns/crypto.py` is narrowly scoped to signing
-(`sign_rrset` and its cache, the ML-DSA RRSIG builder) and private-key loading.
+(`sign_rrset` and its cache, the hand-built RRSIG builder for algorithms 18, 238
+and 239) and private-key loading and checking; the composite key itself lives in
+`adns/composite.py`.
 
-Import layering (acyclic, low to high): `log`, `constants` → `zone` →
-`response` (which also imports `crypto`) → `config` → `server` → `__main__`.
-`crypto` imports nothing internal. `adns/signer.py` depends on `zone`,
-`crypto`, and `constants`; `adns/keygen.py` on `crypto`. `adns/deleg.py`
+Import layering (acyclic, low to high): `log`, `constants`, `composite` →
+`crypto` → `zone` → `response` (which also imports `crypto`) → `config` →
+`server` → `__main__`. `composite` imports nothing internal, and `crypto` only
+`composite`; `zone` imports `crypto` for `check_key_matches_dnskey`.
+`adns/signer.py` depends on `zone`, `crypto`, and `constants`;
+`adns/keygen.py` on `composite` and `crypto`. `adns/deleg.py`
 depends on `constants` only, and `adns/deleg_rdata.py` on `adns/deleg.py` and
 `__version__`: a self-contained side branch that the server/response path does
 not import.
@@ -884,7 +916,8 @@ Because `mldsa` needs a much newer `cryptography` than the project's floor
 (`cryptography>=43.0.0`), it is imported **lazily**, inside the alg-18 branch,
 never at module top level — a top-level import would `ImportError` on the floor
 and break alg 8/13/15 for everyone. The `mldsa` import in `keygen.py` carries a
-`pylint: disable=import-outside-toplevel` for this reason.
+`pylint: disable=import-outside-toplevel` for this reason; `adns/composite.py`
+imports it the same way for algorithms 238 and 239 (§12.2).
 
 ### 11.2 Key generation
 
@@ -898,24 +931,31 @@ reuses the unchanged `key_id()`/`make_ds()` on the resulting RDATA.
 
 ### 11.3 Signing (offline and online)
 
-Both the offline signer and the online signing path route alg-18 signing through
-a single shared builder, `crypto.mldsa_rrsig_rdata(rrset, private_key, signer,
-dnskey, inception, expiration)`. It reconstructs what `dns.dnssec.sign()` does
+Both the offline signer and the online signing path route alg-18 signing (and
+composite 238/239 signing, §12.4) through a single shared builder,
+`crypto.hand_rrsig_rdata(rrset, sign, signer, dnskey, inception, expiration)`,
+where `sign` is a callable mapping the data to be signed to a signature.
+`crypto.hand_sign_function(private_key, algorithm)` supplies it: for alg 18,
+`lambda data: private_key.sign(data, context=None)`; for 238/239, the composite
+key's own `sign`. The builder reconstructs what `dns.dnssec.sign()` does
 internally, but with the signature computed by `cryptography`:
 
 1. Build an RRSIG rdata template with an **empty** signature (labels =
    `len(name) - 1`, minus one more for a wildcard; `key_tag = key_id(dnskey)`).
-2. Obtain the RFC 4034 §3.1.8.1 data-to-be-signed via dnspython's
+2. Obtain the RFC 4034 §3.1.8.1 data-to-be-signed with
+   `crypto.rrsig_signing_data(rrset, template)`, which calls dnspython's
    algorithm-agnostic **private** helper
    `dns.dnssec._make_rrsig_signature_data(rrset, template, None)`.
-3. Sign with `private_key.sign(data, context=None)` — pure ML-DSA with the
-   spec's empty context — yielding the 2420-octet signature.
+3. Sign with `sign(data)` — for alg 18, pure ML-DSA with the spec's empty
+   context, yielding the 2420-octet signature.
 4. Splice it in with `template.replace(signature=...)`.
 
-`crypto.sign_rrset()` branches on `zone.signing_dnskey.algorithm == 18` to call
-this builder instead of `dns.dnssec.sign()`; the offline signer's
-`rrsig_rdata()` branches identically. Everything downstream — the signature
-cache, the response machinery, the denial-of-existence constructions — is
+`crypto.HAND_SIGNED_ALGS` (`{18, 238, 239}`) is the set of algorithms
+`dns.dnssec.sign()` cannot sign. `crypto.sign_rrset()` branches on
+`zone.signing_dnskey.algorithm in HAND_SIGNED_ALGS` to call this builder
+instead of `dns.dnssec.sign()`; the offline signer's `rrsig_rdata()` branches
+identically on the same set. Everything downstream — the signature cache, the
+response machinery, the denial-of-existence constructions — is
 algorithm-independent and unchanged. A CSK is the natural fit for online alg-18
 signing (§5.1).
 
@@ -926,16 +966,17 @@ online signing. The process-wide signature cache (§5.1) is what makes repeated
 online answers byte-stable despite this.
 
 **The `_make_rrsig_signature_data` dependency is guarded at signing time.** It
-is a private dnspython API; a future dnspython could remove it. The builder
-checks `hasattr(dns.dnssec, "_make_rrsig_signature_data")` on each call and
-raises `crypto.DnssecUnsupported` (a `RuntimeError`, not `SignerError` — the
-check lives in `crypto.py`, which `signer.py` imports, so it cannot depend on
+is a private dnspython API; a future dnspython could remove it.
+`rrsig_signing_data()` checks
+`hasattr(dns.dnssec, "_make_rrsig_signature_data")` on each call and raises
+`crypto.DnssecUnsupported` (a `RuntimeError`, not `SignerError` — the check
+lives in `crypto.py`, which `signer.py` imports, so it cannot depend on
 `signer.py` without a circular import). Checking at signing time rather than
 import time preserves the property that a missing private helper breaks only
-alg-18 signing, never alg 8/13/15. The offline signer's CLI catches
-`(SignerError, DnssecUnsupported)` so the abort is a clean error message; on the
-online path a fired guard degrades to SERVFAIL via the response handler's
-exception path.
+hand-signed (18, 238, 239) signing, never the algorithms dnspython signs itself.
+The offline signer's CLI catches `(SignerError, DnssecUnsupported)` so the
+abort is a clean error message; on the online path a fired guard degrades to
+SERVFAIL via the response handler's exception path.
 
 ### 11.4 Validation and testing
 
@@ -950,3 +991,198 @@ hedged signatures are not reproducible, is verify-based rather than
 fixed-vector. Keys are generated at test time (no key material is committed);
 the modules are guarded with `pytest.importorskip` on the `mldsa` primitive so
 they skip cleanly where `cryptography` lacks it.
+
+---
+
+## 12. Composite ML-DSA (DNSSEC algorithms 238 and 239)
+
+The server implements the two composite algorithms of
+**draft-huque-dnsop-composite-mldsa-01**: 238 (MLDSA44-ECDSAP384SHA384) and 239
+(MLDSA44-ED448). Each combines ML-DSA-44 (§11) with a classical algorithm:
+ECDSA P-384 with SHA-384 (as in alg 14), or Ed448 (as in alg 16). A composite
+signature is the concatenation of the two component signatures over the same
+data, and it is valid only if both components verify. Support spans the same
+surfaces as alg 18: key generation (§9), offline signing (§8), online signing
+(§5.1), and serving.
+
+**Code points.** The draft leaves the numbers as TBD1 and TBD2. 238 and 239 are
+the values its examples and test vectors use, taken from the First Come First
+Served experimental range (228-243) proposed in the expired
+draft-johani-dnsop-dnssec-alg-experimental-range. That registry was never
+created, so the values are squatted, not assigned: they must not be used in
+production, and they will change when IANA assigns numbers. dnspython knows
+nothing of them; it parses composite DNSKEY and RRSIG records as opaque rdata,
+and `key_id()` and `make_ds()` work on them unchanged, as for alg 18 (§11.1).
+
+Composite DNSKEYs and RRSIGs are slightly larger than alg 18's, so the same
+TC/TCP fallback applies (§7, §11), with no composite-specific size handling.
+
+### 12.1 Wire format
+
+Fixed by the draft (sizes in octets):
+
+| | 238 MLDSA44-ECDSAP384SHA384 | 239 MLDSA44-ED448 |
+|---|---|---|
+| Public key | ML-DSA-44 key (1312) ‖ P-384 x‖y (96, no 0x04 prefix) = 1408 | ML-DSA-44 key (1312) ‖ Ed448 key (57) = 1369 |
+| Signature | ML-DSA-44 sig (2420) ‖ P-384 r‖s (48+48) = 2516 | ML-DSA-44 sig (2420) ‖ Ed448 sig (114) = 2534 |
+| Private key (`.private`) | ML-DSA-44 seed (32) ‖ P-384 scalar (48, big-endian) = 80 | ML-DSA-44 seed (32) ‖ Ed448 private key (57) = 89 |
+| ML-DSA context | `DNSSEC-MLDSA44-ECDSAP384SHA384` (30) | `DNSSEC-MLDSA44-ED448` (20) |
+| Classical half | ECDSA P-384, SHA-384 | Ed448, empty context |
+
+Both halves sign the same M, the RFC 4034 §3.1.8.1 data to be signed (whose
+RRSIG RDATA part carries the composite algorithm number). Unlike alg 18, which
+uses the empty context, the ML-DSA half is signed with the per-algorithm context
+string above. Verification checks the key and signature lengths first, then
+requires both halves to verify.
+
+### 12.2 `adns/composite.py`
+
+The composite key logic lives in its own module, a leaf that imports nothing
+internal:
+
+- `PARAMS`, the per-algorithm parameter table (number, mnemonic, context,
+  classical half, public/signature/private lengths), and
+  `COMPOSITE_ALGS = {238, 239}`.
+- `CompositePrivateKey`, holding the algorithm, the 32-octet ML-DSA seed and the
+  classical private key. `generate(alg)` makes a fresh key;
+  `private_key_text()` and `from_private_key_text()` write and read the
+  `.private` text (§12.3); `public_bytes_raw()` returns the DNSKEY public key
+  field; `sign(data)` returns the composite signature (§12.4). Its `repr()`
+  shows only the algorithm, and parse errors don't echo the file's contents, so
+  key material doesn't reach logs.
+- `CompositePublicKey`, a length-checked DNSKEY public key field.
+- `composite_verify(alg, public_key, data, signature)`: length checks, then both
+  halves; it returns False on any failure and never raises. The server does not
+  validate, so this is the test suite's oracle (§12.6), and is available to a
+  future validator.
+
+As for alg 18 (§11.1), the `mldsa` module of `cryptography` is imported lazily,
+inside the functions that need it. Importing `adns.composite`, `adns.crypto`,
+`adns.keygen` or `adns.signer` never imports `mldsa`, so they work on a
+`cryptography` without ML-DSA, and algorithms 8 through 16 keep working there;
+loading a `.private` file on such a build fails with an error naming the
+`cryptography` version required.
+
+### 12.3 The `.private` key file
+
+A composite key has no PKCS8 form: there is no OID for it, and `cryptography`
+has no composite key type. A PEM with an invented label would be an
+adns-only format that no other tool reads. Composite keys therefore use the
+text format described in §6.5 of the draft, the v1.3 private-key file format
+used by several DNSSEC implementations (and in the examples of
+draft-westerbaan-dnssec-mldsa), with one `PrivateKey` field holding both
+components:
+
+```
+Private-key-format: v1.3
+Algorithm: 238 (MLDSA44-ECDSAP384SHA384)
+PrivateKey: <base64 of the 80-octet (238) or 89-octet (239) private key>
+```
+
+The `PrivateKey` value is the private key of §12.1: the ML-DSA-44 seed followed
+by the classical private key. `private_key_text()` emits exactly these three
+lines, each newline-terminated, byte-identical to the draft vectors'
+`private_key_file`. `from_private_key_text()` strips each line and skips blank
+ones (so CRLF line endings are accepted), then requires
+`Private-key-format: v1.3`, an `Algorithm:` whose leading number is 238 or 239
+(the parenthesized mnemonic is not checked), and a `PrivateKey:` that is valid
+base64 of the right decoded length for that algorithm; anything else raises
+`ValueError`. Only 238 and 239 use this format; every other algorithm,
+including 18 (§11.2), stays PKCS8 PEM.
+
+Files are named `<zone>+<alg>+<keytag>.private` (`.prepublish.private` when
+pre-published), beside the `.pem` names of the other algorithms (§8, §9).
+
+**The loader dispatches on content, not suffix.** `crypto.load_private_key()`
+reads the file; if it begins with `Private-key-format:`, it is parsed as a
+composite key, and anything else goes to `load_pem_private_key()` as before.
+That one function serves both the server's `private_key:` and the signer's key
+discovery, so both accept `.private` files with no further plumbing.
+
+### 12.4 Signing
+
+Composite keys take the hand-built RRSIG path shared with alg 18 (§11.3): 238
+and 239 are in `crypto.HAND_SIGNED_ALGS`, and `hand_sign_function()` returns
+the key's own `sign`. `CompositePrivateKey.sign(M)`:
+
+1. signs M with ML-DSA-44 (pure ML-DSA, with the algorithm's context string),
+   **hedged**: `cryptography` has no deterministic ML-DSA, and the draft
+   recommends the hedged variant;
+2. signs M with the classical key: ECDSA P-384 with SHA-384 and **RFC 6979
+   deterministic** nonces (`deterministic_signing=True`), its DER signature
+   converted to fixed-width r‖s; or Ed448, deterministic by definition;
+3. returns the ML-DSA signature followed by the classical one.
+
+So the ML-DSA half differs on every signing while the classical half is
+reproducible. As for alg 18, the signature cache (§5.1) keeps repeated online
+answers byte-stable.
+
+**No partial signatures** (draft §9.10). If either half fails, the exception
+propagates and no signature is returned; no code path emits an RRSIG with only
+one half. Offline, that aborts the signer before any output is written; online,
+it degrades to SERVFAIL through the response handler's exception path.
+
+**No component key reuse** (draft §5, §9.3). `CompositePrivateKey.generate()`
+always makes a fresh ML-DSA seed and a fresh P-384 or Ed448 key, and neither
+`adnskeygen` nor `signzone` can build a composite key from an existing
+standalone alg 13/14/16/18 key.
+
+### 12.5 Key and DNSKEY consistency check
+
+`crypto.check_key_matches_dnskey(private_key, dnskey)` runs wherever a private
+key is paired with a DNSKEY: in the signer's `discover_keys()` (a failure is a
+`SignerError`), and in `Zone.init_key()` for online signing, against the zone's
+signing DNSKEY (a failure fails the zone load in `make_single_zone()`). A
+composite key must have the DNSKEY's algorithm and exactly its public key, and
+a composite-algorithm DNSKEY must have a composite key. This turns a wrong key
+file under the right name, such as a `.private` copied from another zone or an
+alg-13 PEM renamed to `+238+`, into an error instead of a zone of bad
+signatures. Keys of other algorithms are not checked, as before.
+
+### 12.6 Validation and testing
+
+dnspython cannot validate 238 or 239, so the tests use `composite_verify()` as
+their oracle, over M rebuilt independently from an empty-signature RRSIG
+template. `tests/pytest/test_composite.py` covers the key class, the `.private`
+format, the loader, the consistency check, `adnskeygen` and `signzone`;
+`tests/pytest/test_composite_online.py` covers online signing by a live server
+for both algorithms. Both are guarded with `pytest.importorskip` on the `mldsa`
+primitive.
+
+**Test vectors.** `tests/pytest/vectors/composite-mldsa-vectors.json` is a
+verbatim copy of `scripts/vectors/vectors.json` from the draft's repository
+(github.com/shuque/draft-huque-dnsop-composite-mldsa, commit `830f844`), to be
+updated only by re-copying; `tests/pytest/vectors/README.md` records this. It
+holds the draft's two published example keys, which are intended test material
+(the rest of the suite generates its keys at test time). The checks against it
+fall into two groups:
+
+- **Byte-matched.** From each example's ML-DSA seed and classical private key:
+  the DNSKEY public key, key tag (37260 for 238, 49573 for 239), DS, and
+  `private_key_file` text, plus the round trip through
+  `from_private_key_text()`. For all 18 vectors, M rebuilt through
+  `crypto.rrsig_signing_data()` equals the published `signed_data_hex`. The
+  classical half of our signature over M equals the last 96 (238) or 114 (239)
+  octets of the published signature.
+- **Verify-only.** The ML-DSA half. The published signatures use deterministic
+  ML-DSA (rnd = 0), which `cryptography` cannot produce, so our hedged half is
+  checked by verification. `composite_verify()` accepts the 2 positive vectors
+  and rejects the 16 negative ones (`empty-ctx`, `other-ctx`, `swapped`,
+  `bad-classical`, `bad-mldsa`, `sig-short`, `sig-long` and `key-short`, for
+  each algorithm).
+
+Round trips with fresh keys: `adnskeygen -a 238/239 -K` writes a 0600
+`.private` file, `.dnskey` and `.ds`, and no `.pem`; `signzone` signs a fixture
+zone, and every RRSIG has the exact length and verifies; the
+`composite_online_server` fixture serves `mldsa-online.test` with a fresh
+composite CSK, and its live RRSIGs (SOA, DNSKEY, NSEC denial) verify. Negative
+cases cover no-overwrite across all private-key suffixes, `.pem` and `.private`
+for one key, key/DNSKEY mismatch (signer, `init_key()`, server start-up),
+malformed `.private` text, a signing failure in either half (no partial
+signature), and that importing the package does not import `mldsa`.
+
+**Interoperability** is checked by hand, outside pytest: adns-generated keys
+and signatures are written out as a vectors-format document (marked
+`deterministic: false`) and checked with the draft repository's independent Go
+verifier (`scripts/verify/`), which checks the DS, key tag, private key file, M
+and composite signature of each vector.

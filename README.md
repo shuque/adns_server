@@ -32,8 +32,12 @@ several methods of denial of existence:
   (RFC 7129, Appendix B).
 
 The 'dnssec: true' parameter must be specified in the configuration file
-for signed zones. The 'dynamic_signing: true' and 'private_key: /path/to/privatekey.pem'
-options are needed for online signing.
+for signed zones. The 'dynamic_signing: true' and 'private_key:
+/path/to/privatekey' options are needed for online signing. The private key is
+a PKCS#8 PEM file or, for the composite algorithms 238 and 239, a `.private`
+file (see **Composite private key files** below); the server tells the two
+apart by content, not by file name. A composite key must match the zone's
+signing DNSKEY (algorithm and public key), or the zone fails to load.
 
 ## Offline Signing
 
@@ -51,10 +55,13 @@ $ signzone example.com zonefile.example
 It signs both NSEC and NSEC3 zones (add an `NSEC3PARAM` record at the apex to
 select NSEC3), supports CSK and split KSK/ZSK key setups, and enables key
 rollover by treating a published DNSKEY with no matching private key as
-publish-only. Keys are the keytag-named triples produced by `adnskeygen`
-(`<zone>+<alg>+<keytag>.pem`, see below); `-K/--keydir` points at that
-directory. RRSIG validity is controlled with `-i/--inception`, `-e/--expiration`
-(BIND-compatible time syntax, e.g. `+30d`), and `-j/--jitter`.
+publish-only. Keys are the keytag-named files produced by `adnskeygen`
+(`<zone>+<alg>+<keytag>.pem`, or `<zone>+<alg>+<keytag>.private` for the
+composite algorithms 238 and 239; see below); `-K/--keydir` points at that
+directory. A DNSKEY with both a `.pem` and a `.private` file is an error, and
+so is a composite key that does not match its DNSKEY. RRSIG validity is
+controlled with `-i/--inception`, `-e/--expiration` (BIND-compatible time
+syntax, e.g. `+30d`), and `-j/--jitter`.
 
 The signer shares its entire zone and DNSSEC model with the server, so its
 output matches the server's serving semantics by construction. This is what lets
@@ -103,7 +110,7 @@ Existence — see **[DELEG.md](DELEG.md)**.
 
 * Python 3.9 or later
 * Python Cryptography module, version 43.0.0 or later (50.0.0 or later, with
-  ML-DSA support, for algorithm 18)
+  ML-DSA support, for algorithms 18, 238 and 239)
 * The dnspython module, version 2.7.0 or later
 * sortedcontainers
 * PyYAML module
@@ -197,7 +204,7 @@ zones:
     dnssec: true
     file: "zonefile.onlinesigning"
     dynamic_signing: true
-    private_key: "/path/to/privatekey.pem"
+    private_key: "/path/to/privatekey.pem"    # or a .private file (238/239)
 ```
 
 ### Running under systemd
@@ -225,15 +232,19 @@ options:
   -h, --help            show this help message and exit
   -a N                  DNSSEC algorithm number: 8 (RSASHA256), 13
                         (ECDSAP256SHA256), 14 (ECDSAP384SHA384), 15 (ED25519),
-                        16 (ED448), 18 (MLDSA44) (default: 13)
+                        16 (ED448), 18 (MLDSA44), 238
+                        (MLDSA44-ECDSAP384SHA384), 239 (MLDSA44-ED448)
+                        (default: 13)
   -b N, --bits N        RSA key size in bits for algorithm 8; ignored for all
                         other algorithms (default: 1280, minimum: 1280)
   -f N                  Value of DNSKEY flags field (default: 257)
-  -K DIR, --keydir DIR  write keytag-named .pem/.dnskey/.ds triple here (the
-                        private key is then not printed)
-  --prepublish          write the private key as .prepublish.pem so the DNSKEY
-                        can be pre-published while signzone ignores it until
-                        it is renamed to .pem (requires -K)
+  -K DIR, --keydir DIR  write keytag-named private key (.pem; .private for
+                        238/239), .dnskey and .ds files here (the private key
+                        is then not printed)
+  --prepublish          write the private key as .prepublish.pem
+                        (.prepublish.private for 238/239) so the DNSKEY can be
+                        pre-published while signzone ignores it until it is
+                        renamed (requires -K)
 ```
 
 An example usage to generate an ECDSA NIST P256 (algorithm 13)
@@ -261,23 +272,75 @@ example.com. 7200 IN DNSKEY 257 3 13 oBQvOkuVPdp7Wes6EcWra7UlyI3u9EeM nRd79CSmq4
 
 `adnskeygen` generates keys for algorithms 8 (RSASHA256), 13 (ECDSAP256SHA256),
 and 15 (ED25519) — the set marked RECOMMENDED for signing in the IANA DNSSEC
-Algorithm Numbers registry — plus 14 (ECDSAP384SHA384) and 16 (ED448), for which signing is MAY in that
-registry, and 18 (ML-DSA-44), the post-quantum algorithm of FIPS 204, tracking
-draft-westerbaan-dnssec-mldsa (see Design.md §11). For algorithm 8, `-b/--bits` sets the RSA modulus (default and minimum
-1280 bits; a small default keeps NSEC3 negative responses under the common
-path-MTU). Algorithm 18 requires a `cryptography` build with ML-DSA support
-(50.0.0 or later). The server itself imposes no algorithm allowlist for serving
-or online signing: it serves zones pre-signed with any algorithm supported by
-dnspython/`cryptography` (e.g. RSA zones signed by BIND's `dnssec-signzone`) and
-can online-sign with any algorithm `adnskeygen` produces (8, 13, 14, 15, 16, 18).
+Algorithm Numbers registry — plus 14 (ECDSAP384SHA384) and 16 (ED448), for
+which signing is MAY in that registry; 18 (ML-DSA-44), the post-quantum
+algorithm of FIPS 204, tracking draft-westerbaan-dnssec-mldsa (see Design.md
+§11); and 238 (MLDSA44-ECDSAP384SHA384) and 239 (MLDSA44-ED448), the composite
+ML-DSA-44 + classical algorithms of draft-huque-dnsop-composite-mldsa-01 (see
+Design.md §12). A composite signature is the concatenation of an ML-DSA-44 and
+a classical signature over the same data, and is valid only if both are. 238
+and 239 are squatted experimental code points that the draft uses until IANA
+assigns numbers; don't use them in production. For algorithm 8, `-b/--bits`
+sets the RSA modulus (default and minimum 1280 bits; a small default keeps
+NSEC3 negative responses under the common path-MTU). Algorithms 18, 238 and 239
+require a `cryptography` build with ML-DSA support (50.0.0 or later). The
+server itself imposes no algorithm allowlist for serving or online signing: it
+serves zones pre-signed with any algorithm supported by dnspython/`cryptography`
+(e.g. RSA zones signed by BIND's `dnssec-signzone`) and can online-sign with any
+algorithm `adnskeygen` produces (8, 13, 14, 15, 16, 18, 238, 239).
 
 Without `-K`, the private key is printed to standard output, as in the example
 above, and goes nowhere else. With `-K DIR`, it is written only to
-`DIR/<zone>+<alg>+<keytag>.pem` (or `.prepublish.pem`) and is not printed. That
-file is created owner-only (mode 0600) before any key material is written, and
-a keydir created by `adnskeygen` is made 0700. Existing files are never
-overwritten: if any file of the triple already exists (e.g. a keytag collision
-with an existing key), `adnskeygen` exits with an error and writes nothing.
+`DIR/<zone>+<alg>+<keytag>.pem` (or `.prepublish.pem`) — for algorithms 238 and
+239, `DIR/<zone>+<alg>+<keytag>.private` (or `.prepublish.private`) — and is
+not printed. That file is created owner-only (mode 0600) before any key
+material is written, with `O_EXCL`, so an existing file or symlink at the path
+is refused rather than written through; a keydir created by `adnskeygen` is
+made 0700. Existing files are never overwritten: if the `.dnskey` or `.ds`
+file, or a private key under any of the four suffixes (`.pem`,
+`.prepublish.pem`, `.private`, `.prepublish.private`, whatever the key's
+algorithm), already exists for the key's basename (e.g. a keytag collision with
+an existing key), `adnskeygen` exits with an error and writes nothing.
+
+#### Composite private key files (`.private`)
+
+Algorithms 238 and 239 have no PKCS#8 encoding (there is no OID for them, and
+`cryptography` has no composite key type), so their private keys are stored in
+the text format described in draft-huque-dnsop-composite-mldsa-01 §6.5: the
+v1.3 private-key file format used by several DNSSEC implementations (and in the
+examples of draft-westerbaan-dnssec-mldsa), with both component keys in one
+`PrivateKey` field. Only 238 and 239 use it; every other algorithm, including
+18, keeps PKCS#8 PEM. A 238 key file looks like this:
+
+```
+Private-key-format: v1.3
+Algorithm: 238 (MLDSA44-ECDSAP384SHA384)
+PrivateKey: <base64 of the 80-octet private key>
+```
+
+* `Private-key-format:` must be `v1.3`.
+* `Algorithm:` the algorithm number, then its mnemonic in parentheses
+  (`239 (MLDSA44-ED448)` for 239). Only the leading number is read, and it must
+  be 238 or 239; the mnemonic is informational.
+* `PrivateKey:` the base64 encoding, on one line, of the 32-octet ML-DSA-44
+  seed followed by the classical private key: the 48-octet big-endian P-384
+  private scalar for 238 (80 octets in all), or the 57-octet Ed448 private key
+  for 239 (89 octets in all).
+
+`adnskeygen` writes exactly these three lines, each ending in a newline. When
+reading, each line is stripped of surrounding whitespace and blank lines are
+skipped, so CRLF line endings are accepted; a wrong format version, a
+non-composite algorithm, a missing field, invalid base64, or a decoded key of
+the wrong length is an error. The server (`private_key:`) and `signzone` both
+detect the format by content, not by suffix: a file that begins with
+`Private-key-format:` is read as a composite key, and anything else as PEM.
+Wherever a composite key is paired with a DNSKEY (`signzone` key discovery, and
+the zone's signing DNSKEY for online signing), its algorithm and public key
+must match that DNSKEY, so a wrong key file is an error rather than a zone of
+bad signatures.
+
+The file holds the unencrypted private key, and gets the same 0600, `O_EXCL`
+and no-overwrite treatment as a PEM key (above).
 
 ## Generating DELEG / DELEGPARAM Records
 

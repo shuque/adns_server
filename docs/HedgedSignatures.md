@@ -163,8 +163,11 @@ adns_server signs algorithm 18 via
 `cryptography.hazmat.primitives.asymmetric.mldsa.MLDSA44PrivateKey.sign(data,
 context=None)`: pure ML-DSA with the empty context string required by
 draft-westerbaan-dnssec-mldsa. The shared builder is
-`adns/crypto.py:mldsa_rrsig_rdata`, used by both online signing and the offline
-signer. This is the **hedged** variant.
+`adns/crypto.py:hand_rrsig_rdata`, with the signing callable from
+`hand_sign_function`, used by both online signing and the offline signer. This
+is the **hedged** variant. (The composite algorithms 238 and 239 use the same
+builder and sign their ML-DSA-44 half hedged too, with a per-algorithm context
+string; see Design.md §12.)
 
 Verified empirically with cryptography 50.0.0: signing the same input twice
 with a fixed key (`from_seed_bytes(bytes(32))`) yields two different, both-valid
