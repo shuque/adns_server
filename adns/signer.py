@@ -36,7 +36,8 @@ import dns.dnssec
 import dns.exception
 from dns.rdtypes.dnskeybase import SEP
 
-from adns.crypto import (load_private_key, key_basename, mldsa_rrsig_rdata,
+from adns.crypto import (load_private_key, key_basename, hand_rrsig_rdata,
+                         hand_sign_function, HAND_SIGNED_ALGS,
                          DnssecUnsupported)
 from adns.zone import zone_from_file, make_nsec_rrset, make_nsec3_rrset, nsec3hash
 from adns.constants import AUTH_IN_PARENT_RRTYPES
@@ -48,8 +49,6 @@ class SignerError(Exception):
 
 _UNIT_SECONDS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400,
                  'w': 604800, 'y': 31536000}
-
-ALG_MLDSA44 = 18
 
 
 def parse_duration(spec):
@@ -171,13 +170,14 @@ def rrsig_rdata(rrset, private_key, signer,      # pylint: disable=too-many-posi
     Uncached RRSIG generation with explicit absolute times -- the offline
     analog of the server's cached sign_rrset(). Returns RRSIG rdata.
 
-    Algorithm 18 (ML-DSA-44) is signed by mldsa_rrsig_rdata() (in adns.crypto)
-    because dns.dnssec.sign() rejects it; every other algorithm goes through
-    dns.dnssec.sign() unchanged.
+    Algorithms 18 (ML-DSA-44) and 238/239 (composite) are signed by
+    hand_rrsig_rdata() (in adns.crypto) because dns.dnssec.sign() rejects
+    them; every other algorithm goes through dns.dnssec.sign() unchanged.
     """
-    if dnskey.algorithm == ALG_MLDSA44:
-        return mldsa_rrsig_rdata(rrset, private_key, signer, dnskey,
-                                 inception, expiration)
+    if dnskey.algorithm in HAND_SIGNED_ALGS:
+        return hand_rrsig_rdata(
+            rrset, hand_sign_function(private_key, dnskey.algorithm), signer,
+            dnskey, inception, expiration)
     return dns.dnssec.sign(rrset, private_key, signer, dnskey,
                            inception=inception, expiration=expiration)
 

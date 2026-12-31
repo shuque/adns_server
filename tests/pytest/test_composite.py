@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -14,7 +15,12 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import dns.dnssec    # noqa: E402
+import dns.name      # noqa: E402
 import dns.rrset     # noqa: E402
+
+import adns.crypto   # noqa: E402
+import adns.signer   # noqa: E402
+from adns.zone import HashableRRset    # noqa: E402
 
 from adns.composite import (    # noqa: E402
     CompositePrivateKey, composite_verify)
@@ -38,6 +44,13 @@ def _rr_args(line):
 
 def _dnskey(v):
     return dns.rrset.from_text(*_rr_args(v["dnskey"]))
+
+
+def _rrset(v):
+    lines = [_rr_args(line) for line in v["rrset"]]
+    owner, ttl, rdclass, rdtype, _ = lines[0]
+    return dns.rrset.from_text_list(owner, ttl, rdclass, rdtype,
+                                    [rest for *_, rest in lines])
 
 
 def _rrsig(v):
@@ -209,3 +222,105 @@ def test_parse_errors_do_not_echo_key_material(name):
         CompositePrivateKey.from_private_key_text(text)
     assert secret not in str(exc.value)
     assert "AAAA" not in str(exc.value)
+
+
+def _dnskey_for(key, alg):
+    b64 = base64.b64encode(key.public_bytes_raw()).decode()
+    return dns.rrset.from_text("c.test.", 3600, "IN", "DNSKEY",
+                               f"257 3 {alg} {b64}")[0]
+
+
+@pytest.mark.parametrize("v", VECTORS, ids=[v["name"] for v in VECTORS])
+def test_signed_data_matches_vector(v):
+    template = _rrsig(v)[0].replace(signature=b"")
+    m = adns.crypto.rrsig_signing_data(_rrset(v), template)
+    assert m.hex() == v["signed_data_hex"]
+
+
+@pytest.mark.parametrize("alg", [238, 239])
+def test_rrsig_offline_and_online_verify(alg):
+    key = CompositePrivateKey.generate(alg)
+    dnskey = _dnskey_for(key, alg)
+    origin = dns.name.from_text("c.test.")
+    rrset = dns.rrset.from_text("www.c.test.", 3600, "IN", "A", "192.0.2.1")
+    now = int(time.time())
+    off = adns.signer.rrsig_rdata(rrset, key, origin, dnskey,
+                                  now - 3600, now + 172800)
+
+    class _Zone:
+        pass
+    z = _Zone()
+    z.privatekey = key
+    z.origin = origin
+    z.signing_dnskey = dnskey
+    on = adns.crypto.sign_rrset(z, HashableRRset(rrset))[0]
+    for sig in (off, on):
+        assert sig.algorithm == alg
+        assert sig.key_tag == dns.dnssec.key_id(dnskey)
+        assert len(sig.signature) == {238: 2516, 239: 2534}[alg]
+        data = adns.crypto.rrsig_signing_data(
+            rrset, sig.replace(signature=b""))
+        assert composite_verify(alg, key.public_bytes_raw(), data,
+                                sig.signature)
+
+
+def test_load_private_key_dispatches_on_content(tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    text = POSITIVE[238]["private_key_file"]
+    for name in ("k.private", "k.pem"):
+        path = tmp_path / name
+        path.write_text(text)
+        loaded = adns.crypto.load_private_key(str(path))
+        assert isinstance(loaded, CompositePrivateKey)
+        assert loaded.algorithm == 238
+    pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption())
+    path = tmp_path / "x.private"
+    path.write_bytes(pem)
+    assert isinstance(adns.crypto.load_private_key(str(path)),
+                      ec.EllipticCurvePrivateKey)
+    bad = tmp_path / "bad.private"
+    bad.write_bytes(b"Private-key-format: v1.3\nAlgorithm: \xff\xfe\n")
+    with pytest.raises(ValueError) as exc:
+        adns.crypto.load_private_key(str(bad))
+    assert "\\xff" not in str(exc.value)
+
+
+def test_load_private_key_old_cryptography(tmp_path, monkeypatch):
+    def _boom(_text):
+        raise ImportError("no mldsa")
+    monkeypatch.setattr(CompositePrivateKey, "from_private_key_text",
+                        staticmethod(_boom))
+    path = tmp_path / "k.private"
+    path.write_text(POSITIVE[238]["private_key_file"])
+    with pytest.raises(ValueError, match="cryptography >= 50"):
+        adns.crypto.load_private_key(str(path))
+
+
+def test_check_key_matches_dnskey_accepts_matching_pair():
+    key = CompositePrivateKey.generate(238)
+    adns.crypto.check_key_matches_dnskey(key, _dnskey_for(key, 238))
+
+
+def test_check_key_matches_dnskey_rejects_other_public_key():
+    key = CompositePrivateKey.generate(238)
+    other = CompositePrivateKey.generate(238)
+    with pytest.raises(ValueError):
+        adns.crypto.check_key_matches_dnskey(key, _dnskey_for(other, 238))
+
+
+def test_check_key_matches_dnskey_rejects_algorithm_mismatch():
+    key = CompositePrivateKey.generate(238)
+    other = CompositePrivateKey.generate(239)
+    with pytest.raises(ValueError):
+        adns.crypto.check_key_matches_dnskey(key, _dnskey_for(other, 239))
+
+
+def test_check_key_matches_dnskey_rejects_pem_key_for_composite_dnskey():
+    from cryptography.hazmat.primitives.asymmetric import ec
+    key = CompositePrivateKey.generate(238)
+    with pytest.raises(ValueError):
+        adns.crypto.check_key_matches_dnskey(
+            ec.generate_private_key(ec.SECP384R1()), _dnskey_for(key, 238))
