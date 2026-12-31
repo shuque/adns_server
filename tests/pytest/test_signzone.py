@@ -12,6 +12,7 @@ if REPO_ROOT not in sys.path:
 
 import adns.zone     # noqa: E402
 import adns.crypto    # noqa: E402
+import signutil       # noqa: E402
 
 pytestmark = pytest.mark.signer
 
@@ -1002,8 +1003,100 @@ def test_adnskeygen_cli_alg16_writes_triple(tmp_path):
     assert dns.dnssec.key_id(rdata) == tag_in_name
 
 
+def test_generate_key_alg14():
+    """generate_key(14) yields a secp384r1 key with a 96-octet DNSKEY."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    priv, pub = adns.keygen.generate_key(14)
+    assert isinstance(priv, ec.EllipticCurvePrivateKey)
+    assert priv.curve.name == "secp384r1"
+    rdata = adns.keygen.dnskey_rdata_for(pub, 14, 257)
+    assert rdata.algorithm == 14 and len(rdata.key) == 96
+
+
+def test_adnskeygen_cli_alg14_writes_triple(tmp_path):
+    """adnskeygen -a 14 writes a +014+ key triple whose PEM loads as P-384."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    keydir = tmp_path / "keys"
+    result = subprocess.run(
+        GENKEY + ["p384.test", "-a", "14", "-f", "257",
+                  "--keydir", str(keydir)],
+        capture_output=True, text=True, check=True, env=SUBPROCESS_ENV)
+    pems = list(keydir.glob("p384.test+014+*.pem"))
+    assert len(pems) == 1, result.stdout
+    base = pems[0].name[:-4]
+    assert (keydir / (base + ".dnskey")).exists()
+    ds_path = keydir / (base + ".ds")
+    assert ds_path.exists()
+    assert ds_path.read_text().startswith("p384.test. IN DS ")
+    assert (pems[0].stat().st_mode & 0o777) == 0o600
+    key = adns.crypto.load_private_key(str(pems[0]))
+    assert isinstance(key, ec.EllipticCurvePrivateKey)
+    assert key.curve.name == "secp384r1"
+    tag_in_name = int(base.rsplit("+", 1)[1])
+    rdata = adns.keygen.dnskey_rdata_for(key.public_key(), 14, 257)
+    assert dns.dnssec.key_id(rdata) == tag_in_name
+
+
+def test_alg14_signatures_validate_offline_and_online():
+    """
+    An alg-14 (ECDSAP384SHA384) key signs an RRset via both the offline
+    (signer.rrsig_rdata) and online (crypto.sign_rrset) paths, and
+    dns.dnssec.validate accepts both.
+    """
+    import time
+    import dns.name
+    import dns.rrset
+    import dns.dnssec
+    from adns.zone import HashableRRset
+
+    priv, pub = adns.keygen.generate_key(14)
+    origin = dns.name.from_text("p384.test.")
+    dnskey = dns.dnssec.make_dnskey(pub, 14, 257, 3)
+    dnskey_rrset = dns.rrset.from_text_list(
+        origin, 7200, "IN", "DNSKEY", [dnskey.to_text()])
+    rrset = dns.rrset.from_text("www.p384.test.", 3600, "IN", "A",
+                                "192.0.2.1")
+    keyring = {origin: dnskey_rrset}
+
+    now = int(time.time())
+    off_sig = adns.signer.rrsig_rdata(rrset, priv, origin, dnskey,
+                                      now - 3600, now + 172800)
+    assert off_sig.algorithm == 14
+    off_rrsig = dns.rrset.from_rdata(rrset.name, 3600, off_sig)
+    dns.dnssec.validate(rrset, off_rrsig, keyring)
+
+    class _Zone:
+        pass
+    z = _Zone()
+    z.privatekey = priv
+    z.origin = origin
+    z.signing_dnskey = dnskey
+    on_rrsig = adns.crypto.sign_rrset(z, HashableRRset(rrset))
+    assert on_rrsig[0].algorithm == 14
+    dns.dnssec.validate(rrset, on_rrsig, keyring)
+
+
+def test_alg14_signzone_end_to_end(tmp_path):
+    """Sign the signer-mldsa.test fixture with a fresh alg-14 key; validate all."""
+    import dns.rrset
+
+    zone, keys, dnskey = signutil.sign_fixture_with_new_key(
+        tmp_path, "signer-mldsa.test", 14)
+    keyring = {zone.origin: dns.rrset.from_rdata(zone.origin, 7200, dnskey)}
+    n = 0
+    for rrset, rrsig in signutil.iter_rrsigs(zone):
+        assert rrsig.algorithm == 14 and rrsig.key_tag == keys[0].keytag
+        dns.dnssec.validate(
+            rrset, dns.rrset.from_rdata(rrset.name, rrset.ttl, rrsig),
+            keyring, now=1_700_000_000)
+        n += 1
+    assert n >= 9
+
+
 def test_adnskeygen_cli_rejects_alg_rsasha1():
-    """argparse choices reject an algorithm outside {8,13,15,16,18} (e.g. 5)."""
+    """argparse choices reject an algorithm outside {8,13,14,15,16,18} (e.g. 5)."""
     result = subprocess.run(
         GENKEY + ["x.test", "-a", "5"],
         capture_output=True, text=True, check=False, env=SUBPROCESS_ENV)
@@ -1160,78 +1253,34 @@ def test_mldsa_offline_signing_end_to_end(tmp_path):
     discover_keys -> sign_zone path, and verify every RRSIG with an independent
     MLDSA44PublicKey.verify() of the reconstructed RFC 4034 3.1.8.1 data.
     """
-    import base64
-    import dns.name
-    import dns.rrset
     import dns.rdataclass
-    import dns.rdatatype
     import dns.dnssec
     import dns.rdtypes.ANY.RRSIG
     from cryptography.hazmat.primitives.asymmetric import mldsa
 
-    sz = _signzone()
-    zone_name = "signer-mldsa.test"
-
-    # 1. Generate the alg-18 CSK triple into a tmp keydir via the keygen CLI.
-    keydir = tmp_path / "keys"
-    subprocess.run(
-        GENKEY + [zone_name, "-a", "18", "-f", "257", "--keydir", str(keydir)],
-        capture_output=True, text=True, check=True, env=SUBPROCESS_ENV)
-    dnskey_file = list(keydir.glob(f"{zone_name}+018+*.dnskey"))[0]
-
-    # 2. Load the fixture and inject the generated apex DNSKEY (the fixture has
-    #    no $INCLUDE because the key is random per run).
-    cwd = os.getcwd()
-    os.chdir(ZONE_DIR)
-    try:
-        zone = adns.zone.zone_from_file(
-            dns.name.from_text(zone_name), f"{zone_name}/zonefile")
-    finally:
-        os.chdir(cwd)
-    origin = zone.origin
-    # The .dnskey file is "<owner> <ttl> IN DNSKEY <flags> 3 18 <b64>"; take the
-    # rdata after the DNSKEY token.
-    dnskey_line = dnskey_file.read_text().split("DNSKEY", 1)[1].strip()
-    dnskey_rdata = dns.rdata.from_text(dns.rdataclass.IN,
-                                       dns.rdatatype.DNSKEY, dnskey_line)
-    zone.find_rdataset(origin, dns.rdatatype.DNSKEY, create=True).add(
-        dnskey_rdata, 7200)
-
-    # 3. Discover the key, strip, and sign (NSEC mode; no NSEC3PARAM in fixture).
-    keys = sz.discover_keys(zone, str(keydir))
-    sz.strip_dnssec(zone)
-    now = 1_700_000_000
-    inception, expiration = now - 3600, now + 2592000
-    sz.sign_zone(zone, keys, inception, expiration, 0)
+    zone, keys, dnskey_rdata = signutil.sign_fixture_with_new_key(
+        tmp_path, "signer-mldsa.test", 18)
 
     # 4. Independent verify oracle over every RRSIG in the signed zone.
     # (dnskey_rdata.key holds the raw public-key bytes; going via str() and
     # splitting on whitespace would only grab the first base64 wrap-chunk.)
     pub = mldsa.MLDSA44PublicKey.from_public_bytes(dnskey_rdata.key)
     verified = 0
-    for name, node in zone.nodes.items():
-        for rrsig_ds in [r for r in node.rdatasets
-                         if r.rdtype == dns.rdatatype.RRSIG]:
-            covered = rrsig_ds.covers
-            covered_ds = node.get_rdataset(dns.rdataclass.IN, covered)
-            rrset = dns.rrset.RRset(name, dns.rdataclass.IN, covered)
-            rrset.update(covered_ds)
-            for rrsig in rrsig_ds:
-                assert rrsig.algorithm == 18
-                assert rrsig.key_tag == keys[0].keytag
-                labels = len(name) - 1
-                if name.is_wild():
-                    labels -= 1
-                template = dns.rdtypes.ANY.RRSIG.RRSIG(
-                    rdclass=dns.rdataclass.IN, rdtype=dns.rdatatype.RRSIG,
-                    type_covered=covered, algorithm=18, labels=labels,
-                    original_ttl=rrset.ttl, expiration=rrsig.expiration,
-                    inception=rrsig.inception, key_tag=rrsig.key_tag,
-                    signer=rrsig.signer, signature=b"")
-                data = dns.dnssec._make_rrsig_signature_data(
-                    rrset, template, None)
-                pub.verify(rrsig.signature, data, context=None)
-                verified += 1
+    for rrset, rrsig in signutil.iter_rrsigs(zone):
+        assert rrsig.algorithm == 18
+        assert rrsig.key_tag == keys[0].keytag
+        labels = len(rrset.name) - 1
+        if rrset.name.is_wild():
+            labels -= 1
+        template = dns.rdtypes.ANY.RRSIG.RRSIG(
+            rdclass=dns.rdataclass.IN, rdtype=dns.rdatatype.RRSIG,
+            type_covered=rrset.rdtype, algorithm=18, labels=labels,
+            original_ttl=rrset.ttl, expiration=rrsig.expiration,
+            inception=rrsig.inception, key_tag=rrsig.key_tag,
+            signer=rrsig.signer, signature=b"")
+        data = dns.dnssec._make_rrsig_signature_data(rrset, template, None)
+        pub.verify(rrsig.signature, data, context=None)
+        verified += 1
     # apex SOA + NS + DNSKEY + ns A + www A + www AAAA + NSEC chain (>= 4 NSECs)
     assert verified >= 9
 

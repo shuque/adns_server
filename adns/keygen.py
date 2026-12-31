@@ -27,7 +27,7 @@ from dns.rdtypes.dnskeybase import SEP
 from adns.crypto import key_basename
 
 
-ECDSA_CURVE = ec.SECP256R1()
+ECDSA_CURVES = {13: ec.SECP256R1(), 14: ec.SECP384R1()}
 RSA_BITS_FLOOR = 1280
 RSA_BITS_DEFAULT = 1280
 RSA_PUBLIC_EXPONENT = 65537
@@ -43,14 +43,15 @@ def process_arguments():
     parser.add_argument("zone", help="DNS zone name")
     parser.add_argument("-a", type=int, dest='algorithm', metavar='N',
                         default=13,
-                        choices=[8, 13, 15, 16, 18],
+                        choices=[8, 13, 14, 15, 16, 18],
                         help="DNSSEC algorithm number: 8 (RSASHA256), "
-                             "13 (ECDSAP256SHA256), 15 (ED25519), "
+                             "13 (ECDSAP256SHA256), 14 (ECDSAP384SHA384), "
+                             "15 (ED25519), "
                              "16 (ED448), 18 (MLDSA44) (default: %(default)d)")
     parser.add_argument("-b", "--bits", type=int, metavar='N',
                         default=RSA_BITS_DEFAULT,
                         help="RSA key size in bits for algorithm 8; ignored "
-                             f"for 13/15/16/18 (default: %(default)d, "
+                             f"for all other algorithms (default: %(default)d, "
                              f"minimum: {RSA_BITS_FLOOR})")
     parser.add_argument("-f", type=int, dest='flags', metavar='N',
                         default=257,
@@ -71,8 +72,8 @@ def generate_key(algorithm, bits=RSA_BITS_DEFAULT):
     Generate DNSSEC key for given algorithm.
 
     For algorithm 8 (RSASHA256), bits sets the RSA modulus size (minimum
-    RSA_BITS_FLOOR); bits is ignored for 13/15/16/18, which have fixed key
-    sizes.
+    RSA_BITS_FLOOR); bits is ignored for all other algorithms, which have
+    fixed key sizes.
     """
     if algorithm == 8:
         if bits < RSA_BITS_FLOOR:
@@ -80,8 +81,8 @@ def generate_key(algorithm, bits=RSA_BITS_DEFAULT):
                 f"RSA key size {bits} below minimum {RSA_BITS_FLOOR} bits")
         private_key = rsa.generate_private_key(
             public_exponent=RSA_PUBLIC_EXPONENT, key_size=bits)
-    elif algorithm == 13:
-        private_key = ec.generate_private_key(ECDSA_CURVE)
+    elif algorithm in ECDSA_CURVES:
+        private_key = ec.generate_private_key(ECDSA_CURVES[algorithm])
     elif algorithm == 15:
         private_key = ed25519.Ed25519PrivateKey.generate()
     elif algorithm == 16:

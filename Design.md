@@ -519,9 +519,10 @@ delegation would.
 ### 5.5 Supported signature algorithms
 
 The **key-generation tool (`adnskeygen`, §9) generates algorithms 8
-(RSASHA256), 13 (ECDSAP256SHA256), 15 (ED25519), 16 (ED448), and 18
-(ML-DSA-44)**: the three marked RECOMMENDED for signing in the IANA DNSSEC
-Algorithm Numbers registry, plus Ed448 (MAY in that registry) and the
+(RSASHA256), 13 (ECDSAP256SHA256), 14 (ECDSAP384SHA384), 15 (ED25519), 16
+(ED448), and 18 (ML-DSA-44)**: the three marked RECOMMENDED for signing in the
+IANA DNSSEC Algorithm Numbers registry, plus ECDSA P-384 and Ed448 (MAY in that
+registry) and the
 pre-standard post-quantum algorithm 18 (see §11).
 ECDSA/EdDSA remain the natural choice for online signing (cheap public-key
 operations); RSASHA256 is supported primarily for precomputed offline
@@ -701,7 +702,7 @@ in draft-huque-dnsop-multi-alg-rules.
 
 `adns/keygen.py` (console script `adnskeygen`, `adns.keygen:main`; also
 runnable as `python3 -m adns.keygen`) generates an RSASHA256 (alg 8),
-ECDSA P-256 (alg 13), Ed25519 (alg 15), Ed448 (alg 16), or ML-DSA-44 (alg 18)
+ECDSA P-256 (alg 13), ECDSA P-384 (alg 14), Ed25519 (alg 15), Ed448 (alg 16), or ML-DSA-44 (alg 18)
 key and prints the DNSKEY RDATA/keytag, the DNSKEY RRset, and (for SEP keys)
 the DS. With `-K DIR` it writes the keytag-named triple the signer
 consumes: `<zone>+<alg>+<keytag>.{pem,dnskey}`, plus `.ds` **only for SEP keys**
