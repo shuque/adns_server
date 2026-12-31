@@ -6,10 +6,10 @@ Offline DELEG-aware DNSSEC zone signer for adns_server.
 Strips any existing DNSSEC records and re-signs from scratch with explicit
 absolute RRSIG times, writing <zonefile>.signed atomically. Keys are
 discovered from the keydir by matching each apex DNSKEY to a .pem or
-.private file: the SEP key(s) sign the DNSKEY RRset and the ZSK(s) sign everything else, so a
-KSK/ZSK split or a single combined-signing key (CSK) both work with no
-flag. The mode of authenticated denial is data-driven: an apex NSEC3PARAM
-record makes the signer build an NSEC3 chain (using that record's
+.private file: the SEP key(s) sign the DNSKEY RRset and the ZSK(s) sign
+everything else, so a KSK/ZSK split or a single combined-signing key (CSK)
+both work with no flag. The mode of authenticated denial is data-driven: an
+apex NSEC3PARAM record makes the signer build an NSEC3 chain (using that record's
 parameters), otherwise it builds an NSEC chain. DELEG cuts are signed
 authoritatively in the delegating zone: the DELEG (and any DS) RRset at a cut
 is signed and its type appears in the delegation-point NSEC/NSEC3 bitmap, while
@@ -37,8 +37,8 @@ import dns.exception
 from dns.rdtypes.dnskeybase import SEP
 
 from adns.crypto import (load_private_key, check_key_matches_dnskey,
-                         key_basename, hand_rrsig_rdata, hand_sign_function, HAND_SIGNED_ALGS,
-                         DnssecUnsupported)
+                         key_basename, hand_rrsig_rdata, hand_sign_function,
+                         HAND_SIGNED_ALGS, DnssecUnsupported)
 from adns.zone import zone_from_file, make_nsec_rrset, make_nsec3_rrset, nsec3hash
 from adns.constants import AUTH_IN_PARENT_RRTYPES
 
@@ -197,9 +197,10 @@ def rrsig_rdata(rrset, private_key, signer,      # pylint: disable=too-many-posi
 
 def classify_signers(keys):
     """
-    Return (dnskey_signers, rest_signers) from the active (PEM-bearing)
-    keys. Invariant (Signer.md §§3-4): the DNSKEY RRset is signed by every SEP
-    key that has a PEM; everything else by every non-SEP key that has a PEM. A
+    Return (dnskey_signers, rest_signers) from the active keys (those with a
+    private key file, .pem or .private). Invariant (Signer.md §§3-4): the
+    DNSKEY RRset is signed by every SEP key that has a private key; everything
+    else by every non-SEP key that has one. A
     single SEP key with no separate ZSK is a CSK and signs both.
     """
     active = [k for k in keys if k.private_key is not None]
@@ -537,8 +538,8 @@ def print_summary(zone, keys, keydir, output_path, out=sys.stderr):
     Emit a succinct signing summary (dnssec-signzone style) to stderr: the
     active keys loaded, the signing algorithm(s), the denial-of-existence mode,
     and per-algorithm active/present key counts. "active" = published DNSKEY
-    with a matching PEM (used to sign); "present" = published but publish-only,
-    no PEM. The output path (if not stdout) is printed to stdout so the tool
+    with a matching private key file, .pem or .private (used to sign);
+    "present" = published but publish-only, no private key. The output path (if not stdout) is printed to stdout so the tool
     stays scriptable.
     """
     zonename = zone.origin.to_text().rstrip('.')

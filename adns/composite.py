@@ -152,7 +152,11 @@ class CompositePrivateKey:
             if not sep:
                 raise ValueError(
                     f"malformed private key file: no ':' on line {lineno}")
-            fields[name.strip()] = value.strip()
+            name = name.strip()
+            if name in fields:
+                raise ValueError(
+                    f"duplicate field {name!r} on line {lineno}")
+            fields[name] = value.strip()
         if fields.get("Private-key-format") != PRIVATE_FORMAT:
             raise ValueError(f"Private-key-format must be {PRIVATE_FORMAT}")
         alg_field = fields.get("Algorithm", "").split()

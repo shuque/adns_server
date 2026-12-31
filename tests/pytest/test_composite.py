@@ -535,3 +535,48 @@ def test_server_refuses_mismatched_composite_key(tmp_path):
     assert proc.returncode == 1
     assert ("error: load zone mldsa-online.test. failed: private key"
             in proc.stdout + proc.stderr)
+
+
+def test_load_private_key_tolerates_bom_and_leading_blank_line(tmp_path):
+    v = POSITIVE[238]
+    path = tmp_path / "k+238+37260.private"
+    path.write_bytes(b"\xef\xbb\xbf\r\n" + v["private_key_file"].encode())
+    loaded = adns.crypto.load_private_key(str(path))
+    assert loaded.private_key_text() == v["private_key_file"]
+
+
+def test_duplicate_field_rejected_without_echoing_value():
+    secret = "AAAASECRETBASE64"
+    text = ("Private-key-format: v1.3\n"
+            "Algorithm: 238 (MLDSA44-ECDSAP384SHA384)\n"
+            "PrivateKey: AAAA\n"
+            f"PrivateKey: {secret}\n")
+    with pytest.raises(ValueError) as exc:
+        CompositePrivateKey.from_private_key_text(text)
+    msg = str(exc.value)
+    assert "PrivateKey" in msg and "line 4" in msg
+    assert secret not in msg
+    assert "AAAA" not in msg
+
+
+@pytest.mark.parametrize("alg", [18, 238, 239])
+def test_keygen_without_mldsa_exits_cleanly(alg, monkeypatch, capsys):
+    import adns.composite   # pylint: disable=import-outside-toplevel
+    import adns.keygen      # pylint: disable=import-outside-toplevel
+
+    def _missing():
+        raise ModuleNotFoundError("no mldsa")
+
+    monkeypatch.setattr(adns.composite, "_mldsa", _missing)
+    # Hide an already-imported module from `from ... import mldsa`.
+    import cryptography.hazmat.primitives.asymmetric as asym  # noqa: E402  pylint: disable=import-outside-toplevel
+    monkeypatch.delattr(asym, "mldsa", raising=False)
+    monkeypatch.setitem(
+        sys.modules, "cryptography.hazmat.primitives.asymmetric.mldsa", None)
+    monkeypatch.setattr(sys, "argv", ["adnskeygen", "x.test", "-a", str(alg)])
+    with pytest.raises(SystemExit) as exc:
+        adns.keygen.main()
+    assert exc.value.code not in (0, None)
+    assert ("algorithms 18, 238 and 239 need cryptography >= 50.0.0"
+            in str(exc.value.code))
+    assert "Traceback" not in capsys.readouterr().err

@@ -1096,7 +1096,7 @@ def test_alg14_signzone_end_to_end(tmp_path):
 
 
 def test_adnskeygen_cli_rejects_alg_rsasha1():
-    """argparse choices reject an algorithm outside {8,13,14,15,16,18} (e.g. 5)."""
+    """argparse choices reject an algorithm not offered by adnskeygen (e.g. 5)."""
     result = subprocess.run(
         GENKEY + ["x.test", "-a", "5"],
         capture_output=True, text=True, check=False, env=SUBPROCESS_ENV)

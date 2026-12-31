@@ -136,10 +136,12 @@ def dnskey_rdata_for(public_key, algorithm, flags, protocol=PROTOCOL):
     Build the DNSKEY rdata for a public key.
 
     dnspython 2.7.0's dns.dnssec.make_dnskey() cannot serialize an ML-DSA
-    (algorithm 18) or composite (238/239) public key, so for those we assemble the DNSKEY from
-    presentation text instead -- '<flags> <protocol> <algorithm> <base64 key>',
-    the FIPS 204 raw public key. dns.dnssec.key_id() and make_ds() operate on
-    the resulting rdata unchanged.
+    (algorithm 18) or composite (238/239) public key, so for those we
+    assemble the DNSKEY from presentation text instead --
+    '<flags> <protocol> <algorithm> <base64 key>', where the key is the FIPS
+    204 raw public key (alg 18) or, for 238/239, the ML-DSA-44 raw public key
+    followed by the classical public key. dns.dnssec.key_id() and make_ds()
+    operate on the resulting rdata unchanged.
     """
     if algorithm in HAND_SIGNED_ALGS:
         pubkey_b64 = base64.b64encode(public_key.public_bytes_raw()).decode()
@@ -176,11 +178,13 @@ def write_private_key_file(path, data):
         f.write(data)
 
 
-def write_key_triple(keydir, zone, algorithm, keytag, private_key,  # pylint: disable=too-many-positional-arguments
+# pylint: disable-next=too-many-positional-arguments
+def write_key_triple(keydir, zone, algorithm, keytag, private_key,
                      dnskey_rrset, ds_rr, prepublish=False):
     """
-    Write <basename>.pem/.dnskey (.private for composite algs 238/239) into keydir, plus <basename>.ds when ds_rr is
-    not None. zone is a dns.name.Name.
+    Write <basename>.pem/.dnskey (.private for composite algs 238/239) into
+    keydir, plus <basename>.ds when ds_rr is not None. zone is a
+    dns.name.Name.
 
     The .ds file is written only for SEP keys (KSK/CSK); a ZSK is passed
     ds_rr=None and gets no DS file, since it is not a secure entry point in
@@ -225,10 +229,11 @@ def main():
     """
     CLI entry point.
 
-    Without -K the private key (PEM, or v1.3 text for 238/239) is printed to stdout (the only place it
-    goes). With -K it is written owner-only to the keydir and not printed, so
-    it doesn't end up in terminal scrollback or captured logs; the files are
-    written before anything is printed, so a collision exits with no output.
+    Without -K the private key (PEM, or v1.3 text for 238/239) is printed to
+    stdout (the only place it goes). With -K it is written owner-only to the
+    keydir and not printed, so it doesn't end up in terminal scrollback or
+    captured logs; the files are written before anything is printed, so a
+    collision exits with no output.
     """
 
     config = process_arguments()
@@ -240,6 +245,9 @@ def main():
         private_key, public_key = generate_key(config.algorithm, config.bits)
     except ValueError as exc:
         raise SystemExit(f"adnskeygen: {exc}") from exc
+    except ImportError:
+        raise SystemExit("adnskeygen: algorithms 18, 238 and 239 need "
+                         "cryptography >= 50.0.0") from None
 
     dnskey_rdata = dnskey_rdata_for(public_key, config.algorithm, config.flags)
     keytag = dns.dnssec.key_id(dnskey_rdata)

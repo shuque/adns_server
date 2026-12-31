@@ -3,8 +3,9 @@ Online-signing machinery for adns_server and the offline signer.
 
 Holds the one process-wide signature cache (sign_rrset), private-key loading
 (load_private_key: PEM, or the v1.3 .private text of composite keys), the
-hand-built RRSIG path for algorithms dnspython cannot sign (18, 238, 239), and the shared key-file naming helper (key_basename) used
-by both the signer and the key generator.
+hand-built RRSIG path for algorithms dnspython cannot sign (18, 238, 239),
+and the shared key-file naming helper (key_basename) used by both the signer
+and the key generator.
 """
 
 import threading
@@ -164,9 +165,10 @@ def load_private_key(keyfile):
     """
     with open(keyfile, 'rb') as fkeyfile:
         data = fkeyfile.read()
-    if data.startswith(b"Private-key-format:"):
+    data_stripped = data.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if data_stripped.startswith(b"Private-key-format:"):
         try:
-            text = data.decode("ascii")
+            text = data_stripped.decode("ascii")
         except UnicodeDecodeError:
             raise ValueError(
                 "composite private key file is not ASCII text") from None

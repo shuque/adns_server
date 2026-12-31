@@ -1185,4 +1185,8 @@ signature), and that importing the package does not import `mldsa`.
 and signatures are written out as a vectors-format document (marked
 `deterministic: false`) and checked with the draft repository's independent Go
 verifier (`scripts/verify/`), which checks the DS, key tag, private key file, M
-and composite signature of each vector.
+and composite signature of each vector. On 2026-12-31 the verifier
+accepted `adnskeygen`-generated 238 and 239 keys and adns hedged signatures.
+Its "valid vector is not marked deterministic; regeneration cannot be
+checked" line is the expected note for hedged signatures, printed after
+verification succeeds.
