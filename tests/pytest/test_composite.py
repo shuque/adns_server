@@ -195,3 +195,17 @@ def test_composite_import_is_lazy():
     out = subprocess.run([sys.executable, "-c", code], env=SUBPROCESS_ENV,
                          capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "False"
+
+
+@pytest.mark.parametrize("name", ["no-colon", "wrapped-continuation"])
+def test_parse_errors_do_not_echo_key_material(name):
+    secret = "AAAASECRETBASE64"
+    head = "Private-key-format: v1.3\nAlgorithm: 238 (MLDSA44-ECDSAP384SHA384)\n"
+    if name == "no-colon":
+        text = head + "PrivateKey " + secret + "\n"
+    else:
+        text = head + "PrivateKey: AAAA\n" + secret + "\n"
+    with pytest.raises(ValueError) as exc:
+        CompositePrivateKey.from_private_key_text(text)
+    assert secret not in str(exc.value)
+    assert "AAAA" not in str(exc.value)

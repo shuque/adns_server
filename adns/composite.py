@@ -120,8 +120,8 @@ class CompositePrivateKey:
             self._classical = _classical_private(params, bytes(classical))
             self._mldsa = _mldsa().MLDSA44PrivateKey.from_seed_bytes(
                 bytes(mldsa_seed))
-        except ValueError as exc:
-            raise ValueError(f"invalid composite key components: {exc}") from None
+        except ValueError:
+            raise ValueError("invalid composite key components") from None
         self.algorithm = algorithm
         self._params = params
         self._seed = bytes(mldsa_seed)
@@ -144,13 +144,14 @@ class CompositePrivateKey:
     def from_private_key_text(cls, text):
         """Parse the v1.3 private key file text; raise ValueError on error."""
         fields = {}
-        for line in text.splitlines():
+        for lineno, line in enumerate(text.splitlines(), 1):
             line = line.strip()
             if not line:
                 continue
             name, sep, value = line.partition(":")
             if not sep:
-                raise ValueError(f"malformed private key line: {line!r}")
+                raise ValueError(
+                    f"malformed private key file: no ':' on line {lineno}")
             fields[name.strip()] = value.strip()
         if fields.get("Private-key-format") != PRIVATE_FORMAT:
             raise ValueError(f"Private-key-format must be {PRIVATE_FORMAT}")
@@ -160,7 +161,7 @@ class CompositePrivateKey:
         try:
             algorithm = int(alg_field[0])
         except ValueError:
-            raise ValueError(f"bad Algorithm field: {alg_field[0]!r}") from None
+            raise ValueError("Algorithm field does not start with a number") from None
         if algorithm not in PARAMS:
             raise ValueError(f"not a composite algorithm: {algorithm}")
         params = PARAMS[algorithm]
