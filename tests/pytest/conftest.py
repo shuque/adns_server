@@ -266,6 +266,66 @@ def mldsa_online_server(tmp_path_factory):
         yield {"endpoint": endpoint, "pub": pub}
 
 
+@pytest.fixture(scope="session", params=[238, 239])
+def composite_online_server(request, tmp_path_factory):
+    """
+    Serve a composite ML-DSA zone (algorithm 238 or 239) with ONLINE signing.
+
+    Parametrized over the two composite algorithms. Reuses the committed
+    mldsa-online.test zonefile (no separate composite zone): generates a
+    composite CSK with adnskeygen, injects its DNSKEY into a copy of the
+    zone, and launches one dynamic_signing server using the .private key.
+
+    Yields {"endpoint": (host, port), "alg": <238|239>, "pub": <raw public
+    key octets from the DNSKEY>}.
+    """
+    import shutil
+    import dns.rdata
+
+    alg = request.param
+    tmp = tmp_path_factory.mktemp(f"composite_online_{alg}")
+    keydir = tmp / "keys"
+    keydir.mkdir()
+
+    # 1. Generate the composite CSK.
+    subprocess.run(
+        [sys.executable, "-m", "adns.keygen", "mldsa-online.test",
+         "-a", str(alg), "-f", "257", "-K", str(keydir)],
+        capture_output=True, text=True, check=True, env=SUBPROCESS_ENV)
+    dnskey_file = list(keydir.glob(f"mldsa-online.test+{alg}+*.dnskey"))[0]
+    private_file = list(keydir.glob(f"mldsa-online.test+{alg}+*.private"))[0]
+
+    # 2. Copy the committed unsigned zone in and inject the apex DNSKEY line.
+    zonefile = tmp / "zonefile"
+    shutil.copy(os.path.join(ZONE_DIR, "mldsa-online.test", "zonefile"),
+                zonefile)
+    with open(zonefile, "a", encoding="utf-8") as fobj:
+        fobj.write(dnskey_file.read_text())
+
+    # 3. Extract the raw public key from the DNSKEY presentation.
+    dnskey_line = dnskey_file.read_text().split("DNSKEY", 1)[1].strip()
+    dnskey_rdata = dns.rdata.from_text(dns.rdataclass.IN,
+                                       dns.rdatatype.DNSKEY, dnskey_line)
+    pub = dnskey_rdata.key
+
+    # 4. Write a dynamic_signing config (absolute file + key paths).
+    config = tmp / "online.yaml"
+    config.write_text(
+        "config:\n"
+        "  edns: 4096\n"
+        "zones:\n"
+        '  - name: "mldsa-online.test"\n'
+        f'    file: "{zonefile}"\n'
+        "    dnssec: true\n"
+        "    dynamic_signing: true\n"
+        f'    private_key: "{private_file}"\n')
+
+    # 5. Launch the server for the session.
+    with _launch_server(str(config),
+                        f".server-composite-online-{alg}.log") as endpoint:
+        yield {"endpoint": endpoint, "alg": alg, "pub": pub}
+
+
 def _make_query_fn(endpoint):
     """Build a query function bound to a given (host, port) endpoint."""
     host, port = endpoint
