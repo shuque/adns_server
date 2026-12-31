@@ -5,8 +5,8 @@ Offline DELEG-aware DNSSEC zone signer for adns_server.
 
 Strips any existing DNSSEC records and re-signs from scratch with explicit
 absolute RRSIG times, writing <zonefile>.signed atomically. Keys are
-discovered from the keydir by matching each apex DNSKEY to a PEM: the SEP
-key(s) sign the DNSKEY RRset and the ZSK(s) sign everything else, so a
+discovered from the keydir by matching each apex DNSKEY to a .pem or
+.private file: the SEP key(s) sign the DNSKEY RRset and the ZSK(s) sign everything else, so a
 KSK/ZSK split or a single combined-signing key (CSK) both work with no
 flag. The mode of authenticated denial is data-driven: an apex NSEC3PARAM
 record makes the signer build an NSEC3 chain (using that record's
@@ -36,8 +36,8 @@ import dns.dnssec
 import dns.exception
 from dns.rdtypes.dnskeybase import SEP
 
-from adns.crypto import (load_private_key, key_basename, hand_rrsig_rdata,
-                         hand_sign_function, HAND_SIGNED_ALGS,
+from adns.crypto import (load_private_key, check_key_matches_dnskey,
+                         key_basename, hand_rrsig_rdata, hand_sign_function, HAND_SIGNED_ALGS,
                          DnssecUnsupported)
 from adns.zone import zone_from_file, make_nsec_rrset, make_nsec3_rrset, nsec3hash
 from adns.constants import AUTH_IN_PARENT_RRTYPES
@@ -98,9 +98,13 @@ KeyInfo = collections.namedtuple(
 def discover_keys(zone, keydir):
     """
     Return a KeyInfo per apex DNSKEY. For each, compute the keytag and look
-    for <keydir>/<zone>+<alg>+<keytag>.pem; load it if present (active), else
-    the key is publish-only (private_key=None). Errors if the zone has no
-    DNSKEY, or if no DNSKEY has a matching PEM (nothing to sign with).
+    for <keydir>/<zone>+<alg>+<keytag>.pem and .private (exact names;
+    .prepublish.* files are ignored). If exactly one exists, load it and
+    check it against the DNSKEY (active); if neither does, the key is
+    publish-only (private_key=None). Errors if the zone has no DNSKEY, if
+    both files exist for one DNSKEY, if a key cannot be loaded or does not
+    match its DNSKEY, or if no DNSKEY has a private key (nothing to sign
+    with).
     """
     dnskey_rdataset = zone.get_rdataset(zone.origin, dns.rdatatype.DNSKEY)
     if not dnskey_rdataset:
@@ -109,21 +113,30 @@ def discover_keys(zone, keydir):
     keys = []
     for rdata in dnskey_rdataset:
         keytag = dns.dnssec.key_id(rdata)
-        pem = os.path.join(keydir,
-                           key_basename(zonename, rdata.algorithm, keytag)
-                           + ".pem")
+        base = os.path.join(keydir,
+                            key_basename(zonename, rdata.algorithm, keytag))
+        pem = base + ".pem"
+        private = base + ".private"
+        found = [path for path in (pem, private) if os.path.exists(path)]
+        if len(found) == 2:
+            raise SignerError(
+                f"both {pem!r} and {private!r} exist for one DNSKEY; "
+                "remove one")
         private_key = None
-        if os.path.exists(pem):
+        if found:
             try:
-                private_key = load_private_key(pem)
+                private_key = load_private_key(found[0])
+                check_key_matches_dnskey(private_key, rdata)
             except (ValueError, OSError) as exc:
-                raise SignerError(f"cannot load private key {pem!r}: {exc}") from exc
+                raise SignerError(
+                    f"cannot load private key {found[0]!r}: {exc}") from exc
         keys.append(KeyInfo(rdata, keytag, rdata.algorithm,
                             bool(rdata.flags & SEP), private_key))
     if not any(k.private_key is not None for k in keys):
         raise SignerError(
             f"no private key found in {keydir!r} for any DNSKEY of "
-            f"{zonename} (looked for {zonename}+<alg>+<keytag>.pem)")
+            f"{zonename} (looked for {zonename}+<alg>+<keytag>.pem or "
+            ".private)")
     return keys
 
 
@@ -453,7 +466,8 @@ def make_arg_parser():
     parser.add_argument("zonename", help="zone origin (e.g. example.com)")
     parser.add_argument("zonefile", help="unsigned zone file")
     parser.add_argument("-K", "--keydir", default=".",
-                        help="directory of keytag-named PEM keys (default: .)")
+                        help="directory of keytag-named private keys "
+                             "(.pem or .private) (default: .)")
     parser.add_argument("-o", "--output", default=None,
                         help="output file ('-' = stdout); "
                              "default <zonefile>.signed")

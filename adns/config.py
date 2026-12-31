@@ -198,8 +198,13 @@ def make_single_zone(prefs, zonename, config):
             privatekey_path = config['private_key']
             if not privatekey_path.startswith('/') and prefs.workdir:
                 privatekey_path = os.path.join(prefs.workdir, privatekey_path)
-            privatekey = load_private_key(privatekey_path)
-            zone.init_key(privatekey)
+            try:
+                privatekey = load_private_key(privatekey_path)
+                zone.init_key(privatekey)
+            except (ValueError, OSError) as exc_info:
+                print(f"error: load zone {zonename} failed: "
+                      f"private key {privatekey_path}: {exc_info}")
+                sys.exit(1)
             zone.compact_denial = config.get('compact_denial', False)
     try:
         zone.reject_wildcard_deleg()

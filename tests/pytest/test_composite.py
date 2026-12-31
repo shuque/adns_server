@@ -21,6 +21,7 @@ import dns.rrset     # noqa: E402
 
 import adns.crypto   # noqa: E402
 import adns.signer   # noqa: E402
+import signutil      # noqa: E402
 from adns.zone import HashableRRset    # noqa: E402
 
 from adns.composite import (    # noqa: E402
@@ -395,3 +396,142 @@ def test_write_key_triple_composite_refuses_existing_pem(tmp_path):
         adns.keygen.write_key_triple(str(tmp_path), zone, 238, keytag, priv,
                                      rrset, None)
     assert [p.name for p in tmp_path.iterdir()] == [existing.name]
+
+
+# ---------------------------------------------------------------------------
+# signzone key discovery and key/DNSKEY consistency checks
+# ---------------------------------------------------------------------------
+
+def _gen_key(keydir, zone_name, alg, extra=()):
+    subprocess.run(
+        GENKEY + [zone_name, "-a", str(alg), "-f", "257", "-K", str(keydir)]
+        + list(extra),
+        capture_output=True, text=True, check=True, env=SUBPROCESS_ENV)
+
+
+def _load_zone_with_dnskey(keydir, zone_name, alg):
+    """Load a fixture zone and add the apex DNSKEY generated in keydir."""
+    import dns.rdataclass
+    import dns.rdatatype
+    import adns.zone
+    dnskey_file = list(keydir.glob(f"{zone_name}+{alg:03d}+*.dnskey"))[0]
+    cwd = os.getcwd()
+    os.chdir(ZONE_DIR)
+    try:
+        zone = adns.zone.zone_from_file(
+            dns.name.from_text(zone_name), f"{zone_name}/zonefile")
+    finally:
+        os.chdir(cwd)
+    line = dnskey_file.read_text().split("DNSKEY", 1)[1].strip()
+    rdata = dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.DNSKEY, line)
+    zone.find_rdataset(zone.origin, dns.rdatatype.DNSKEY, create=True).add(
+        rdata, 7200)
+    return zone, rdata
+
+
+ZONE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "test_zones")
+
+
+@pytest.mark.parametrize("alg", [238, 239])
+def test_composite_signzone_end_to_end(tmp_path, alg):
+    zone, keys, dnskey = signutil.sign_fixture_with_new_key(
+        tmp_path, "signer-mldsa.test", alg)
+    n = 0
+    for rrset, rrsig in signutil.iter_rrsigs(zone):
+        assert rrsig.algorithm == alg and rrsig.key_tag == keys[0].keytag
+        assert len(rrsig.signature) == {238: 2516, 239: 2534}[alg]
+        data = adns.crypto.rrsig_signing_data(
+            rrset, rrsig.replace(signature=b""))
+        assert composite_verify(alg, dnskey.key, data, rrsig.signature)
+        n += 1
+    assert n >= 9
+
+
+def test_discover_keys_both_pem_and_private_is_error(tmp_path):
+    keydir = tmp_path / "keys"
+    _gen_key(keydir, "signer-mldsa.test", 238)
+    zone, _ = _load_zone_with_dnskey(keydir, "signer-mldsa.test", 238)
+    private = list(keydir.glob("*.private"))[0]
+    pem = private.with_suffix(".pem")
+    pem.write_text(private.read_text())
+    with pytest.raises(adns.signer.SignerError) as info:
+        adns.signer.discover_keys(zone, str(keydir))
+    assert private.name in str(info.value) and pem.name in str(info.value)
+
+
+def test_discover_keys_mismatched_private_is_error(tmp_path):
+    keydir = tmp_path / "keys"
+    _gen_key(keydir, "signer-mldsa.test", 238)
+    zone, _ = _load_zone_with_dnskey(keydir, "signer-mldsa.test", 238)
+    private = list(keydir.glob("*.private"))[0]
+    private.write_text(CompositePrivateKey.generate(238).private_key_text())
+    with pytest.raises(adns.signer.SignerError, match="cannot load private"):
+        adns.signer.discover_keys(zone, str(keydir))
+
+
+def test_discover_keys_ignores_prepublish_private(tmp_path):
+    keydir = tmp_path / "keys"
+    _gen_key(keydir, "signer-mldsa.test", 238, ["--prepublish"])
+    zone, _ = _load_zone_with_dnskey(keydir, "signer-mldsa.test", 238)
+    assert list(keydir.glob("*.prepublish.private"))
+    with pytest.raises(adns.signer.SignerError,
+                       match=r"or \.private\)"):
+        adns.signer.discover_keys(zone, str(keydir))
+
+
+def _zone_with_online_dnskey(tmp_path):
+    keydir = tmp_path / "keys"
+    _gen_key(keydir, "mldsa-online.test", 238)
+    zone, _ = _load_zone_with_dnskey(keydir, "mldsa-online.test", 238)
+    return zone
+
+
+def test_init_key_rejects_mismatched_composite_key(tmp_path):
+    zone = _zone_with_online_dnskey(tmp_path)
+    with pytest.raises(ValueError):
+        zone.init_key(CompositePrivateKey.generate(238))
+
+
+def test_init_key_accepts_matching_composite_key(tmp_path):
+    keydir = tmp_path / "keys"
+    _gen_key(keydir, "mldsa-online.test", 238)
+    zone, _ = _load_zone_with_dnskey(keydir, "mldsa-online.test", 238)
+    zone.init_key(adns.crypto.load_private_key(
+        str(list(keydir.glob("*.private"))[0])))
+
+
+def test_server_refuses_mismatched_composite_key(tmp_path):
+    import shutil
+    import socket
+    keydir = tmp_path / "keys"
+    _gen_key(keydir, "mldsa-online.test", 238)
+    dnskey_file = list(keydir.glob("*.dnskey"))[0]
+    zonefile = tmp_path / "zonefile"
+    shutil.copy(os.path.join(ZONE_DIR, "mldsa-online.test", "zonefile"),
+                zonefile)
+    with open(zonefile, "a", encoding="utf-8") as fobj:
+        fobj.write(dnskey_file.read_text())
+    other = tmp_path / "other.private"
+    other.write_text(CompositePrivateKey.generate(238).private_key_text())
+    config = tmp_path / "bad.yaml"
+    config.write_text(
+        "config:\n"
+        "  edns: 4096\n"
+        "zones:\n"
+        '  - name: "mldsa-online.test"\n'
+        f'    file: "{zonefile}"\n'
+        "    dnssec: true\n"
+        "    dynamic_signing: true\n"
+        f'    private_key: "{other}"\n')
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    proc = subprocess.run(
+        [sys.executable, "-m", "adns", "-c", str(config), "-s", "127.0.0.1",
+         "-p", str(port), "-f"],
+        cwd=ZONE_DIR, env=SUBPROCESS_ENV, timeout=30, capture_output=True,
+        text=True, check=False)
+    assert proc.returncode == 1
+    assert ("error: load zone mldsa-online.test. failed: private key"
+            in proc.stdout + proc.stderr)

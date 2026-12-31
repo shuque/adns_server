@@ -24,6 +24,7 @@ from dns.rdtypes.ANY import NSEC
 from dns.rdtypes.ANY import NSEC3
 from sortedcontainers import SortedDict
 
+from adns.crypto import check_key_matches_dnskey
 from adns.constants import RRtype, AUTH_IN_PARENT_RRTYPES  # pylint: disable=unused-import
 
 
@@ -76,9 +77,10 @@ class Zone(dns.zone.Zone):
 
     def init_key(self, privatekey):
         """Initialize key for online signing"""
-        self.privatekey = privatekey
         self.signing_dnskey = self.get_rdataset(self.origin,
                                                 dns.rdatatype.DNSKEY)[0]
+        check_key_matches_dnskey(privatekey, self.signing_dnskey)
+        self.privatekey = privatekey
         self.keytag = dns.dnssec.key_id(self.signing_dnskey)
 
     def set_soa_min_ttl(self):
