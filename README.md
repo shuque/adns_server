@@ -239,8 +239,8 @@ options:
                         other algorithms (default: 1280, minimum: 1280)
   -f N                  Value of DNSKEY flags field (default: 257)
   -K DIR, --keydir DIR  write keytag-named private key (.pem; .private for
-                        238/239), .dnskey and .ds files here (the private key
-                        is then not printed)
+                        238/239), .dnskey and .ds files into this existing
+                        directory (the private key is then not printed)
   --prepublish          write the private key as .prepublish.pem
                         (.prepublish.private for 238/239) so the DNSKEY can be
                         pre-published while signzone ignores it until it is
@@ -295,8 +295,12 @@ above, and goes nowhere else. With `-K DIR`, it is written only to
 239, `DIR/<zone>+<alg>+<keytag>.private` (or `.prepublish.private`) — and is
 not printed. That file is created owner-only (mode 0600) before any key
 material is written, with `O_EXCL`, so an existing file or symlink at the path
-is refused rather than written through; a keydir created by `adnskeygen` is
-made 0700. Existing files are never overwritten: if the `.dnskey` or `.ds`
+is refused rather than written through. `DIR` must already exist:
+`adnskeygen` never creates it, so a mistyped path is an error (reported before
+any key is generated) rather than a new directory holding the key. Create it
+with the permissions your deployment needs, e.g. 0700, or 0750 with the
+server's group if the server re-reads keys after dropping privileges (a SIGHUP
+reload does). Existing files are never overwritten: if the `.dnskey` or `.ds`
 file, or a private key under any of the four suffixes (`.pem`,
 `.prepublish.pem`, `.private`, `.prepublish.private`, whatever the key's
 algorithm), already exists for the key's basename (e.g. a keytag collision with

@@ -338,6 +338,7 @@ GENKEY = [sys.executable, "-m", "adns.keygen"]
 @pytest.mark.parametrize("alg", [238, 239])
 def test_adnskeygen_composite_writes_private(tmp_path, alg):
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     result = subprocess.run(
         GENKEY + ["comp.test", "-a", str(alg), "-f", "257",
                   "-K", str(keydir)],
@@ -364,6 +365,7 @@ def test_adnskeygen_composite_writes_private(tmp_path, alg):
 
 def test_adnskeygen_composite_prepublish_writes_prepublish_private(tmp_path):
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     subprocess.run(
         GENKEY + ["comp.test", "-a", "239", "-f", "256", "-K", str(keydir),
                   "--prepublish"],
@@ -450,6 +452,7 @@ def test_composite_signzone_end_to_end(tmp_path, alg):
 
 def test_discover_keys_both_pem_and_private_is_error(tmp_path):
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     _gen_key(keydir, "signer-mldsa.test", 238)
     zone, _ = _load_zone_with_dnskey(keydir, "signer-mldsa.test", 238)
     private = list(keydir.glob("*.private"))[0]
@@ -462,6 +465,7 @@ def test_discover_keys_both_pem_and_private_is_error(tmp_path):
 
 def test_discover_keys_mismatched_private_is_error(tmp_path):
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     _gen_key(keydir, "signer-mldsa.test", 238)
     zone, _ = _load_zone_with_dnskey(keydir, "signer-mldsa.test", 238)
     private = list(keydir.glob("*.private"))[0]
@@ -472,6 +476,7 @@ def test_discover_keys_mismatched_private_is_error(tmp_path):
 
 def test_discover_keys_ignores_prepublish_private(tmp_path):
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     _gen_key(keydir, "signer-mldsa.test", 238, ["--prepublish"])
     zone, _ = _load_zone_with_dnskey(keydir, "signer-mldsa.test", 238)
     assert list(keydir.glob("*.prepublish.private"))
@@ -482,6 +487,7 @@ def test_discover_keys_ignores_prepublish_private(tmp_path):
 
 def _zone_with_online_dnskey(tmp_path):
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     _gen_key(keydir, "mldsa-online.test", 238)
     zone, _ = _load_zone_with_dnskey(keydir, "mldsa-online.test", 238)
     return zone
@@ -495,6 +501,7 @@ def test_init_key_rejects_mismatched_composite_key(tmp_path):
 
 def test_init_key_accepts_matching_composite_key(tmp_path):
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     _gen_key(keydir, "mldsa-online.test", 238)
     zone, _ = _load_zone_with_dnskey(keydir, "mldsa-online.test", 238)
     zone.init_key(adns.crypto.load_private_key(
@@ -505,6 +512,7 @@ def test_server_refuses_mismatched_composite_key(tmp_path):
     import shutil
     import socket
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     _gen_key(keydir, "mldsa-online.test", 238)
     dnskey_file = list(keydir.glob("*.dnskey"))[0]
     zonefile = tmp_path / "zonefile"

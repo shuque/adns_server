@@ -63,8 +63,9 @@ def process_arguments():
                         help="Value of DNSKEY flags field (default: %(default)d)")
     parser.add_argument("-K", "--keydir", metavar='DIR', default=None,
                         help="write keytag-named private key (.pem; .private "
-                             "for 238/239), .dnskey and .ds files here (the "
-                             "private key is then not printed)")
+                             "for 238/239), .dnskey and .ds files into this "
+                             "existing directory (the private key is then "
+                             "not printed)")
     parser.add_argument("--prepublish", action="store_true",
                         help="write the private key as .prepublish.pem "
                              "(.prepublish.private for 238/239) so the "
@@ -202,9 +203,9 @@ def write_key_triple(keydir, zone, algorithm, keytag, private_key,
     algorithm), already exists -- in practice a
     keytag collision with an existing key -- FileExistsError is raised before
     anything is written. The private key file is created 0600 (see
-    write_private_key_file); a keydir created here is made 0700.
+    write_private_key_file). keydir must already exist; it is never created
+    here, so a mistyped path fails instead of scattering keys.
     """
-    os.makedirs(keydir, mode=0o700, exist_ok=True)
     basename = key_basename(zone.to_text().rstrip('.'), algorithm, keytag)
     key_path = os.path.join(keydir,
                             basename + private_key_suffix(algorithm,
@@ -239,6 +240,11 @@ def main():
     config = process_arguments()
     if config.prepublish and not config.keydir:
         raise SystemExit("adnskeygen: --prepublish requires -K/--keydir")
+    # Check the keydir before generating anything: it is never created, so a
+    # mistyped path is an error rather than a new directory holding the key.
+    if config.keydir and not os.path.isdir(config.keydir):
+        raise SystemExit(f"adnskeygen: key directory {config.keydir} does "
+                         "not exist or is not a directory")
     zone = dns.name.from_text(config.zone)
 
     try:

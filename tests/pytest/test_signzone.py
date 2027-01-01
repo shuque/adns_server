@@ -37,6 +37,7 @@ GENKEY = [sys.executable, "-m", "adns.keygen"]
 
 def test_adnskeygen_keydir_writes_triple(tmp_path):
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     result = subprocess.run(
         GENKEY + ["signer-nsec.test", "-a", "13", "-f", "257",
                   "--keydir", str(keydir)],
@@ -67,6 +68,7 @@ def test_adnskeygen_keydir_writes_triple(tmp_path):
 
 def test_adnskeygen_prepublish_writes_prepublish_pem(tmp_path):
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     result = subprocess.run(
         GENKEY + ["prepub.test", "-a", "13", "-f", "256",
                   "--keydir", str(keydir), "--prepublish"],
@@ -100,6 +102,7 @@ def test_adnskeygen_ds_only_for_sep_key(tmp_path):
     # DS is emitted (stdout + .ds file) only for SEP keys (KSK/CSK). A KSK
     # (-f 257) gets a .ds; a ZSK (-f 256) does not.
     ksk_dir = tmp_path / "ksk"
+    ksk_dir.mkdir()
     ksk = subprocess.run(
         GENKEY + ["sep.test", "-a", "13", "-f", "257",
                   "--keydir", str(ksk_dir)],
@@ -109,6 +112,7 @@ def test_adnskeygen_ds_only_for_sep_key(tmp_path):
     assert "### DS record" in ksk.stdout
 
     zsk_dir = tmp_path / "zsk"
+    zsk_dir.mkdir()
     zsk = subprocess.run(
         GENKEY + ["sep.test", "-a", "13", "-f", "256",
                   "--keydir", str(zsk_dir)],
@@ -935,6 +939,7 @@ def test_generate_key_mldsa():
 def test_adnskeygen_mldsa_writes_triple(tmp_path):
     """adnskeygen -a 18 writes a +018+ key triple whose PEM loads as ML-DSA-44."""
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     result = subprocess.run(
         GENKEY + ["mldsa.test", "-a", "18", "-f", "257",
                   "--keydir", str(keydir)],
@@ -969,6 +974,7 @@ def test_generate_key_alg8_pem_roundtrips(tmp_path):
 def test_adnskeygen_cli_alg8_writes_triple(tmp_path):
     """adnskeygen -a 8 -b 1280 writes a +008+ key triple that loads."""
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     result = subprocess.run(
         GENKEY + ["rsa.test", "-a", "8", "-b", "1280", "-f", "257",
                   "--keydir", str(keydir)],
@@ -984,6 +990,7 @@ def test_adnskeygen_cli_alg16_writes_triple(tmp_path):
     from cryptography.hazmat.primitives.asymmetric import ed448
 
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     result = subprocess.run(
         GENKEY + ["ed448.test", "-a", "16", "-f", "257",
                   "--keydir", str(keydir)],
@@ -1019,6 +1026,7 @@ def test_adnskeygen_cli_alg14_writes_triple(tmp_path):
     from cryptography.hazmat.primitives.asymmetric import ec
 
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     result = subprocess.run(
         GENKEY + ["p384.test", "-a", "14", "-f", "257",
                   "--keydir", str(keydir)],
@@ -1339,12 +1347,28 @@ def test_private_key_owner_only_before_any_write(tmp_path, monkeypatch,
     assert adns.crypto.load_private_key(str(pem)) is not None
 
 
-def test_new_keydir_is_owner_only(tmp_path, permissive_umask):  # pylint: disable=unused-argument,redefined-outer-name
-    zone, priv, keytag, rrset, ds, _ = _keygen_material()
-    keydir = tmp_path / "keys"
-    adns.keygen.write_key_triple(str(keydir), zone, 13, keytag, priv,
-                                 rrset, ds)
-    assert (keydir.stat().st_mode & 0o777) == 0o700
+def test_cli_missing_keydir_is_error(tmp_path):
+    # A mistyped -K path is an error, not a new directory holding the key.
+    keydir = tmp_path / "no" / "such" / "keys"
+    result = subprocess.run(
+        GENKEY + ["missing.test", "-K", str(keydir)],
+        capture_output=True, text=True, check=False, env=SUBPROCESS_ENV)
+    assert result.returncode != 0
+    assert "does not exist or is not a directory" in result.stderr
+    assert result.stdout == ""
+    assert not (tmp_path / "no").exists()
+
+
+def test_cli_keydir_that_is_a_file_is_error(tmp_path):
+    notdir = tmp_path / "keys"
+    notdir.write_text("not a directory\n")
+    result = subprocess.run(
+        GENKEY + ["notdir.test", "-K", str(notdir)],
+        capture_output=True, text=True, check=False, env=SUBPROCESS_ENV)
+    assert result.returncode != 0
+    assert "does not exist or is not a directory" in result.stderr
+    assert result.stdout == ""
+    assert notdir.read_text() == "not a directory\n"
 
 
 @pytest.mark.parametrize("suffix", [".pem", ".prepublish.pem", ".private",
@@ -1388,7 +1412,7 @@ def test_write_private_key_file_is_exclusive(tmp_path):
 
 def test_cli_keydir_does_not_print_private_key(tmp_path):
     result = subprocess.run(
-        GENKEY + ["quiet.test", "-K", str(tmp_path / "keys")],
+        GENKEY + ["quiet.test", "-K", str(tmp_path)],
         capture_output=True, text=True, check=True, env=SUBPROCESS_ENV)
     assert "PRIVATE KEY" not in result.stdout
     assert "### DNSKEY RRset:" in result.stdout

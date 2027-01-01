@@ -753,8 +753,12 @@ into. Before writing, `write_key_triple` checks that none of
 exists for the basename, whatever the key's algorithm, and raises
 `FileExistsError` if one does. In practice that means a keytag collision with
 an existing key, which used to be silently overwritten. The CLI reports it and
-asks for a rerun. A keydir created by `adnskeygen` is made 0700. The `.dnskey`
-and `.ds` files are public and use ordinary file creation.
+asks for a rerun. The keydir must already exist: `adnskeygen` checks it before
+generating a key and never creates it, so a mistyped `-K` path fails loudly
+instead of leaving a private key in a new, unnoticed directory, and the
+directory's permissions are always the operator's choice (as with BIND's
+`dnssec-keygen -K`). The `.dnskey` and `.ds` files are public and use ordinary
+file creation.
 
 ---
 

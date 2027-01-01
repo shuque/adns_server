@@ -37,6 +37,7 @@ def sign_fixture_with_new_key(tmp_path, zone_name, algorithm, flags=257):
     sign_zone. Returns (zone, keys, dnskey_rdata).
     """
     keydir = tmp_path / "keys"
+    keydir.mkdir()
     subprocess.run(
         GENKEY + [zone_name, "-a", str(algorithm), "-f", str(flags),
                   "-K", str(keydir)],
