@@ -22,7 +22,7 @@ import dns.zone
 # Import the package modules from the repository root.
 sys.path.insert(0, os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..")))
-from adns.config import Preferences, make_single_zone   # noqa: E402
+from adns.config import Preferences, ZoneLoadError, make_single_zone   # noqa: E402
 from adns.zone import Zone   # noqa: E402
 
 pytestmark = pytest.mark.deleg
@@ -96,8 +96,8 @@ def _write_zone(tmp_path):
 
 
 def test_load_aborts_on_wildcard_deleg(tmp_path):
-    """A zone with a wildcard DELEG aborts startup (SystemExit)."""
+    """A zone with a wildcard DELEG aborts startup (ZoneLoadError)."""
     prefs = Preferences()
     config = {"file": _write_zone(tmp_path)}
-    with pytest.raises(SystemExit):
+    with pytest.raises(ZoneLoadError):
         make_single_zone(prefs, dns.name.from_text("wild.test."), config)

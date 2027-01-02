@@ -15,6 +15,7 @@ import yaml
 
 import dns.name
 import dns.exception
+import dns.rdatatype
 
 from adns import __version__
 from adns.zone import ZoneDict, zone_from_file
@@ -55,6 +56,8 @@ class Preferences:                            # pylint: disable=too-many-instanc
     minimal_any: bool = False              # Minimal ANY (RFC 8482)
     nsec_ideal_predecessor: bool = False   # RFC 4470 ideal (0xff-padded) predecessor
     cache_stats: bool = False              # Print online sig cache statistics
+    # Preferences field -> value, only for options given on the command line
+    cli_overrides: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -123,97 +126,257 @@ def make_arg_parser():
     return parser
 
 
-def init_config(prefs, zonedict, only_zones=False):
-    """Initialize parameters and zone files from config file"""
+class ZoneLoadError(Exception):
+    """A zone could not be loaded; the message is one user-facing line."""
 
-    with open(prefs.config, 'r', encoding="utf-8") as configfile:
-        ydoc = yaml.safe_load(configfile)
 
-    if not only_zones:
-        if "config" in ydoc:
-            for key, val in ydoc['config'].items():
-                if key == 'port':
-                    prefs.port = val
-                elif key == 'workdir':
-                    # A -w on the command line overrides the config value,
-                    # and must keep winning across SIGHUP config re-reads.
-                    prefs.workdir = prefs.workdir_cli or val
-                elif key == 'pidfile':
-                    prefs.pidfile = val
-                elif key == 'edns':
-                    prefs.edns_udp_max = val
-                elif key == 'tcp_timeout':
-                    prefs.tcp_timeout = val
-                elif key == 'max_workers':
-                    prefs.max_workers = val
-                elif key == 'user':
-                    prefs.username = val
-                elif key == 'group':
-                    prefs.groupname = val
-                elif key == 'nsid':
-                    prefs.nsid = val.encode()
-                elif key == 'minimal_any':
-                    prefs.minimal_any = val
-                elif key == 'nsec_ideal_predecessor':
-                    prefs.nsec_ideal_predecessor = val
-                elif key == "cache_stats":
-                    prefs.cache_stats = val
-                else:
-                    print(f"error: unrecognized config option: {key}")
-                    sys.exit(1)
+# Preferences that only take effect at startup; a reload keeps the running
+# values (and so resolves relative paths against the running workdir).
+STARTUP_ONLY_PREFS: tuple[str, ...] = (
+    "port", "server", "server_af", "username", "groupname", "pidfile",
+    "workdir", "max_workers", "daemon")
 
-    if "zones" in ydoc:
-        load_zones(prefs, zonedict, ydoc['zones'])
+KNOWN_ZONE_KEYS = frozenset({
+    "name", "file", "dnssec", "dynamic_signing", "private_key",
+    "compact_denial", "udp_truncate_all", "require_server_cookie"})
 
-    if not zonedict.get_zonelist():
-        print("error: no zones defined.")
+# config-file option -> Preferences field (workdir is handled separately)
+CONFIG_OPTION_FIELDS = {
+    "port": "port",
+    "pidfile": "pidfile",
+    "edns": "edns_udp_max",
+    "tcp_timeout": "tcp_timeout",
+    "max_workers": "max_workers",
+    "user": "username",
+    "group": "groupname",
+    "nsid": "nsid",
+    "minimal_any": "minimal_any",
+    "nsec_ideal_predecessor": "nsec_ideal_predecessor",
+    "cache_stats": "cache_stats",
+}
+
+
+@dataclass
+class ZoneResult:
+    """Outcome of loading one zone (detail: summary if ok, else the error)."""
+
+    name: str
+    ok: bool
+    detail: str
+
+
+@dataclass
+class LoadResult:
+    """Everything load_config() produced; errors are lines without 'error: '."""
+
+    prefs: Preferences
+    zonedict: ZoneDict
+    results: list[ZoneResult]
+    errors: list[str]
+    warnings: list[str]
+
+    @property
+    def ok(self) -> bool:
+        """True if nothing went wrong."""
+        return not self.errors
+
+
+def _apply_config_section(prefs, section, errors):
+    """Apply the 'config:' section to prefs; returns the configured workdir."""
+
+    workdir = None
+    for key, val in section.items():
+        if key == 'workdir':
+            workdir = val
+        elif key in CONFIG_OPTION_FIELDS:
+            try:
+                if key == 'nsid':
+                    val = val.encode()
+                setattr(prefs, CONFIG_OPTION_FIELDS[key], val)
+            except (AttributeError, TypeError) as exc_info:
+                errors.append(f"bad value for config option {key}: {exc_info}")
+        else:
+            errors.append(f"unrecognized config option: {key}")
+    return workdir
+
+
+def _read_config(path, errors):
+    """Read the YAML config file; returns a mapping, or None (error added)."""
+
+    try:
+        with open(path, 'r', encoding="utf-8") as configfile:
+            ydoc = yaml.safe_load(configfile)
+    except (OSError, yaml.YAMLError, UnicodeDecodeError) as exc_info:
+        errors.append(f"config file {path}: {exc_info}")
+        return None
+    if ydoc is None:
+        ydoc = {}
+    if not isinstance(ydoc, dict):
+        errors.append(f"config file {path}: top level is not a mapping")
+        return None
+    return ydoc
+
+
+def _load_zone_entry(prefs, entry, index, res):
+    """Load one zone entry into res (a LoadResult); never raises."""
+
+    if not isinstance(entry, dict):
+        res.errors.append(f"zone entry {index} is not a mapping")
+        return
+    rawname = entry.get('name')
+    if not isinstance(rawname, str) or not rawname:
+        res.errors.append(f"zone entry {index}: missing or invalid 'name'")
+        return
+    try:
+        zonename = dns.name.from_text(rawname)
+    except dns.exception.DNSException as exc_info:
+        res.results.append(ZoneResult(rawname, False, str(exc_info)))
+        res.errors.append(f"load zone {rawname} failed: {exc_info}")
+        return
+    name = str(zonename)
+    for key in entry:
+        if key not in KNOWN_ZONE_KEYS:
+            res.warnings.append(
+                f"zone {name}: unrecognized option '{key}'")
+    try:
+        zone = make_single_zone(prefs, zonename, entry)
+    except ZoneLoadError as exc_info:
+        detail = str(exc_info)
+    except Exception as exc_info:       # pylint: disable=broad-exception-caught
+        # A reload must never die on a zone, whatever goes wrong with it.
+        detail = f"{type(exc_info).__name__}: {exc_info}"
+    else:
+        if zonename in res.zonedict.data:
+            res.warnings.append(
+                f"zone {name}: duplicate entry, the later one wins")
+        res.zonedict.add(zonename, zone)
+        res.results.append(ZoneResult(name, True, zone_summary(zone)))
+        return
+    res.results.append(ZoneResult(name, False, detail))
+    res.errors.append(f"load zone {name} failed: {detail}")
+
+
+def load_config(template: Preferences, keep_startup: bool = False) -> LoadResult:
+    """
+    Read template.config and load every zone, without printing or exiting.
+    The template is never modified; the new Preferences are in the result.
+    With keep_startup, the startup-only preferences are copied from the
+    template, so a reload resolves paths against the running workdir.
+    """
+
+    prefs = Preferences(config=template.config,
+                        workdir_cli=template.workdir_cli,
+                        cli_overrides=dict(template.cli_overrides))
+    res = LoadResult(prefs, ZoneDict(), [], [], [])
+    ydoc = _read_config(template.config, res.errors)
+    if ydoc is None:
+        res.zonedict.set_zonelist()
+        return res
+
+    section = ydoc.get('config')
+    config_workdir = None
+    if section is not None:
+        if isinstance(section, dict):
+            config_workdir = _apply_config_section(prefs, section, res.errors)
+        else:
+            res.errors.append("'config' is not a mapping")
+    prefs.workdir = prefs.workdir_cli or config_workdir or None
+    for field_name, val in prefs.cli_overrides.items():
+        setattr(prefs, field_name, val)
+    if keep_startup:
+        for field_name in STARTUP_ONLY_PREFS:
+            setattr(prefs, field_name, getattr(template, field_name))
+
+    zones = ydoc.get('zones')
+    if zones is None:
+        zones = []
+    if isinstance(zones, list):
+        for index, entry in enumerate(zones, start=1):
+            _load_zone_entry(prefs, entry, index, res)
+    else:
+        res.errors.append("'zones' is not a list")
+    res.zonedict.set_zonelist()
+    if not res.zonedict.data and not res.errors:
+        res.errors.append("no zones defined.")
+    return res
+
+
+def init_config(prefs, zonedict):
+    """Transitional shim over load_config(); exits on any error."""
+
+    res = load_config(prefs)
+    if not res.ok:
+        for line in res.errors:
+            print(f"error: {line}")
         sys.exit(1)
-
-
-def load_zones(prefs, zonedict, zonesconfig):
-    """Load all zones"""
-
-    for config in zonesconfig:
-        zonename = dns.name.from_text(config['name'])
-        zone = make_single_zone(prefs, zonename, config)
+    for field_name in set(CONFIG_OPTION_FIELDS.values()) | {"workdir"}:
+        setattr(prefs, field_name, getattr(res.prefs, field_name))
+    for zonename, zone in res.zonedict.data.items():
         zonedict.add(zonename, zone)
     zonedict.set_zonelist()
 
 
-def make_single_zone(prefs, zonename, config):
-    """Read a single zone and return a Zone object"""
+def zone_summary(zone) -> str:
+    """One-line description of a loaded zone, for the check output."""
 
-    zonefile = config['file']
-    if not zonefile.startswith('/') and prefs.workdir:
-        zonefile = os.path.join(prefs.workdir, zonefile)
+    soa = zone.get_rdataset(zone.origin, dns.rdatatype.SOA)
+    text = f"serial {soa[0].serial}  " if soa else "serial ?  "
+    if zone.online_signing():
+        return (f"{text}online, alg {zone.signing_dnskey.algorithm}, "
+                f"tag {zone.keytag}")
+    if zone.dnssec:
+        return f"{text}pre-signed"
+    return f"{text}unsigned"
+
+
+def _resolve(prefs, path):
+    """Resolve a relative path against the working directory, if any."""
+
+    if not path.startswith('/') and prefs.workdir:
+        return os.path.join(prefs.workdir, path)
+    return path
+
+
+def make_single_zone(prefs, zonename, config):
+    """Read a single zone and return a Zone object (ZoneLoadError on failure)"""
+
+    if not config.get('file'):
+        raise ZoneLoadError("no 'file' configured")
+    zonefile = _resolve(prefs, config['file'])
     try:
         zone = zone_from_file(zonename, zonefile)
-    except dns.exception.DNSException as exc_info:
-        print(f"error: load zone {zonename} failed: {exc_info}")
-        sys.exit(1)
+    except (dns.exception.DNSException, OSError) as exc_info:
+        raise ZoneLoadError(str(exc_info)) from exc_info
 
-    if config.get('dnssec', False):
-        zone.init_dnssec()
-        if config.get('dynamic_signing', False):
-            privatekey_path = config['private_key']
-            if not privatekey_path.startswith('/') and prefs.workdir:
-                privatekey_path = os.path.join(prefs.workdir, privatekey_path)
-            try:
-                privatekey = load_private_key(privatekey_path)
-                zone.init_key(privatekey)
-            except (ValueError, OSError) as exc_info:
-                print(f"error: load zone {zonename} failed: "
-                      f"private key {privatekey_path}: {exc_info}")
-                sys.exit(1)
-            zone.compact_denial = config.get('compact_denial', False)
     try:
+        if config.get('dnssec', False):
+            zone.init_dnssec()
+            if config.get('dynamic_signing', False):
+                _init_online_key(prefs, zone, config)
+                zone.compact_denial = config.get('compact_denial', False)
         zone.reject_wildcard_deleg()
     except ValueError as exc_info:
-        print(f"error: load zone {zonename} failed: {exc_info}")
-        sys.exit(1)
+        raise ZoneLoadError(str(exc_info)) from exc_info
     zone.udp_truncate_all = config.get('udp_truncate_all', False)
     zone.require_server_cookie = config.get('require_server_cookie', False)
     return zone
+
+
+def _init_online_key(prefs, zone, config):
+    """Load the private key for a dynamic_signing zone."""
+
+    if not config.get('private_key'):
+        raise ZoneLoadError("dynamic_signing requires private_key")
+    privatekey_path = _resolve(prefs, config['private_key'])
+    try:
+        privatekey = load_private_key(privatekey_path)
+        if not zone.get_rdataset(zone.origin, dns.rdatatype.DNSKEY):
+            raise ZoneLoadError(
+                "no DNSKEY at the zone apex (needed for dynamic_signing)")
+        zone.init_key(privatekey)
+    except (ValueError, OSError) as exc_info:
+        raise ZoneLoadError(
+            f"private key {privatekey_path}: {exc_info}") from exc_info
 
 
 def set_server_af(prefs, address):
