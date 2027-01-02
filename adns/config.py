@@ -6,7 +6,6 @@ config-file / CLI processing functions that build them at startup.
 """
 
 import os
-import sys
 import argparse
 import syslog
 from dataclasses import dataclass, field
@@ -302,21 +301,6 @@ def load_config(template: Preferences, keep_startup: bool = False) -> LoadResult
     if not res.zonedict.data and not res.errors:
         res.errors.append("no zones defined.")
     return res
-
-
-def init_config(prefs, zonedict):
-    """Transitional shim over load_config(); exits on any error."""
-
-    res = load_config(prefs)
-    if not res.ok:
-        for line in res.errors:
-            print(f"error: {line}")
-        sys.exit(1)
-    for field_name in set(CONFIG_OPTION_FIELDS.values()) | {"workdir"}:
-        setattr(prefs, field_name, getattr(res.prefs, field_name))
-    for zonename, zone in res.zonedict.data.items():
-        zonedict.add(zonename, zone)
-    zonedict.set_zonelist()
 
 
 def zone_summary(zone) -> str:

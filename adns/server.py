@@ -31,7 +31,7 @@ from adns import __version__
 from adns.log import log_message, log_fatal, RateLimitedLog
 from adns.crypto import sign_rrset
 from adns.response import DNSquery, DNSresponse
-from adns.config import PROGNAME, init_config
+from adns.config import PROGNAME, load_config
 
 
 def handle_sigterm(signum, frame):
@@ -41,20 +41,64 @@ def handle_sigterm(signum, frame):
     sys.exit(0)
 
 
+_RELOAD_LOCK = threading.Lock()
+
+
+def _swap_in_new_config(ctx):
+    """Load the config and, if it is clean, swap it into ctx (see
+    reload_config). Returns True if the new configuration is now live."""
+
+    result = load_config(ctx.prefs, keep_startup=True)
+    for line in result.warnings:
+        log_message(f'warning: {line}')
+    if not result.ok:
+        for line in result.errors:
+            log_message(f'error: {line}')
+        log_message('control: reload failed; still serving the '
+                    'previous configuration')
+        return False
+    # Plain reference swaps: a worker mid-query keeps the objects it already
+    # fetched.
+    ctx.prefs = result.prefs
+    ctx.zonedict = result.zonedict
+    sign_rrset.cache.clear()
+    log_message(f'control: reload complete: {len(result.zonedict.data)} zones')
+    return True
+
+
+def reload_config(ctx):
+    """Re-read the config and zones; swap them in only if nothing failed.
+
+    Returns True if the new configuration is now live. On any load error the
+    errors are logged and ctx, including the signature cache, is untouched.
+    The lock is taken non-blocking: a signal handler runs on the main thread,
+    so a second SIGHUP arriving mid-reload would deadlock on a blocking
+    acquire."""
+
+    # pylint: disable-next=consider-using-with
+    if not _RELOAD_LOCK.acquire(blocking=False):
+        log_message('control: SIGHUP ignored: a reload is already in progress')
+        return False
+    try:
+        return _swap_in_new_config(ctx)
+    finally:
+        _RELOAD_LOCK.release()
+
+
 def install_signal_handlers(ctx):
     """Install handlers for HUP and TERM signals.
 
     signal.signal() invokes handlers with a fixed (signum, frame) signature, so
     there is no parameter slot to pass ctx in. handle_sighup therefore closes
-    over ctx from this enclosing scope to reach ctx.prefs/ctx.zonedict for the
-    config/zone re-read. SIGTERM needs no such state, so it stays a plain
-    module-level function."""
+    over ctx from this enclosing scope and hands it to reload_config(), which
+    replaces ctx.prefs/ctx.zonedict only if the whole new configuration
+    loads. SIGTERM needs no such state, so it stays a plain module-level
+    function."""
 
     def handle_sighup(signum, frame):
         _, _ = signum, frame
         log_message('control: caught SIGHUP .. re-reading config and zones.')
-        sign_rrset.cache.clear()
-        init_config(ctx.prefs, ctx.zonedict)
+        reload_config(ctx)
 
     signal.signal(signal.SIGTERM, handle_sigterm)
     signal.signal(signal.SIGHUP, handle_sighup)
