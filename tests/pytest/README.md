@@ -79,6 +79,15 @@ Server behavior (live server unless noted):
   import, fault injection).
 - `test_daemon.py` — daemonization, pidfile, fd close, SIGTERM.
 - `test_zone_module.py` — `adns.zone` imports standalone.
+- `test_config_load.py` — the shared loader `adns.config.load_config`: error
+  collection across zones and config, warnings, precedence, startup-only
+  settings (direct import).
+- `test_check.py` — `adns-server -t`: per-zone report and exit status, all
+  errors reported, no port bound, startup listing every error.
+- `test_reload.py` — atomic SIGHUP reload (`adns.server.reload_config`): a
+  failed reload keeps the old data, removed zones stop being served, command
+  line options survive, and a live server sent a real SIGHUP with a broken
+  zone keeps serving.
 
 Tools (no server):
 

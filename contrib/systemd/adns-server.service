@@ -27,7 +27,15 @@ Environment=PYTHONUNBUFFERED=1
 # Use an absolute -c path: in the foreground the server doesn't chdir, and a
 # SIGHUP reload re-reads the config file by the same path.
 ExecStart=/opt/adns/bin/adns-server -f -c /usr/local/etc/adns/adnsconfig.yaml
-# SIGHUP re-reads the config and zone files and clears the signature cache.
+# Check that the config, zones and keys load before starting; a failure
+# prevents the start and prints every error to the journal.
+ExecStartPre=/opt/adns/bin/adns-server -t -c /usr/local/etc/adns/adnsconfig.yaml
+# Reload: ExecReload= commands run in order and stop at the first failure, so
+# a failing check means no SIGHUP is sent and `systemctl reload` reports the
+# errors. SIGHUP re-reads the config and zone files and clears the signature
+# cache; even without the check, a failed reload is logged and the server
+# keeps serving the previous configuration.
+ExecReload=/opt/adns/bin/adns-server -t -c /usr/local/etc/adns/adnsconfig.yaml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s

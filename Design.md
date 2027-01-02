@@ -186,10 +186,12 @@ Server configuration comes from three sources, in strict precedence order:
   is deliberately constructed with no argparse defaults for options that can
   also be set in the config file, so an unsupplied CLI option stays `None` and
   does not clobber a config-file value.
-- `init_config()` reads the YAML config, applying `config:` keys onto
-  `Preferences` and loading the `zones:` list.
-- `process_args()` parses the command line and overlays only the options that
-  were actually given.
+- `load_config()` reads the YAML config, applying `config:` keys onto a new
+  `Preferences` and loading the `zones:` list into a new `ZoneDict` (§3.2).
+- `parse_command_line()` parses the command line and records only the options
+  that were actually given, in `Preferences.cli_overrides`. `load_config()`
+  re-applies them over the config file on every load, including reloads, so
+  the command line keeps winning.
 
 `ServerContext` bundles the resolved `Preferences`, the loaded `ZoneDict`, the
 DNS-cookie secret, and the socket dispatch table. It is passed explicitly into
@@ -220,15 +222,51 @@ served.
 5. Per-zone serving flags (`udp_truncate_all`, `require_server_cookie`) are
    recorded.
 
+`load_config()` is the one loader for startup, SIGHUP reload and
+`adns-server -t`. It never exits or prints and never touches live state: it
+builds a fresh `Preferences` and `ZoneDict` and returns them with the per-zone
+results, and lists of errors and warnings. Config-level problems (unreadable
+file, YAML error, unknown `config:` option, no zones) are collected as errors.
+Every zone is attempted, and a failure in one is recorded against that zone
+(`ZoneLoadError`, raised by `make_single_zone()` and its helpers) while loading
+continues, so all errors are reported at once. An unrecognized key in a zone
+entry is a warning, not an error. The caller decides what to do: startup
+prints the errors and exits 1; `-t` prints them (§10.2, `adns/check.py`);
+reload logs them and keeps the old configuration (§3.3).
+
 Relative zone/key paths are resolved against the working directory; a `-w` on
-the command line wins over the config `workdir` and keeps winning across SIGHUP
-re-reads (`workdir_cli`).
+the command line wins over the config `workdir`, across reloads too
+(`workdir_cli`). The `-c` path is made absolute at startup, since `daemon()`
+changes directory.
 
 ### 3.3 Reload and Termination
 
-SIGHUP re-runs `init_config()` and clears the online signature cache, so zone
-edits and config changes take effect without a restart. Zone *files* are the
-source of truth; the server never writes them back.
+SIGHUP calls `reload_config()`, which is all-or-nothing. It builds a complete
+new configuration with `load_config()` (as the dropped-privilege user, like
+any reload), and only if there were no errors does it replace `ctx.prefs` and
+`ctx.zonedict` (plain reference assignments, so in-flight queries finish on the
+old objects) and clear the online signature cache. Zones removed from the
+config therefore stop being served. On any error, each is logged with
+`log_message` (so it reaches syslog in daemon mode), followed by "reload
+failed; still serving the previous configuration", and nothing changes,
+including the cache. Warnings are logged either way.
+
+Precedence is preserved on reload: the command-line overrides in
+`cli_overrides` are re-applied over the new config. Settings that only take
+effect at startup (`STARTUP_ONLY_PREFS`: port, address, address family, user,
+group, pidfile, workdir, max_workers, daemon) are copied from the running
+preferences; new values are ignored until restart. A SIGHUP arriving while a
+reload is running is logged and ignored (a non-blocking lock guards
+`reload_config()`, because the handler runs on the main thread and a blocking
+acquire would deadlock).
+
+Startup loads config, zones and keys as root before dropping privileges, so a
+key unreadable by the server user loads at startup and would fail only on a
+reload (now logged and survived). `adns-server -t` (`adns/check.py`) runs the
+same loader without serving anything: as root it first drops privileges to the
+configured user/group exactly as `drop_privs()` does, so a passing check means
+a reload will succeed. It prints one line per zone and exits 0 or 1. Zone
+*files* are the source of truth; the server never writes them back.
 
 SIGTERM cleanly terminates the server, and in background mode, deletes the
 pid file.
@@ -297,7 +335,8 @@ returns an RRSIG RRset.
 It is wrapped in a `cachetools.TTLCache` (keyed by zone + `HashableRRset`, §2.3)
 because the same RRset is frequently re-signed across queries, and public-key
 signing is the server's dominant cost. The cache TTL is set below the signature
-lifetime so cached signatures never approach expiry. SIGHUP clears the cache.
+lifetime so cached signatures never approach expiry. A successful SIGHUP
+reload clears the cache (a failed one leaves it alone).
 
 `add_rrset()` is the choke point through which every RRset reaches a response
 section: it dedups, then — for DO queries — either signs online, fetches a
@@ -578,10 +617,11 @@ slot in a `finally` so the slot returns however the handler exits.
   an atexit remover), closes inherited descriptors via a bounded helper
   (`close_range` where available), and reopens 0/1/2 to `/dev/null`.
 - `drop_privs()` drops to a configured uid/gid when started as root.
-- Signal handlers: SIGTERM exits cleanly (letting atexit run); SIGHUP re-reads
-  config/zones and clears the signature cache. `handle_sighup` closes over the
-  context to reach `prefs`/`zonedict`, since `signal.signal` handlers take a
-  fixed `(signum, frame)` signature.
+- Signal handlers: SIGTERM exits cleanly (letting atexit run); SIGHUP calls
+  `reload_config()` (§3.3), which swaps in a fully loaded new configuration and
+  clears the signature cache, or logs the errors and changes nothing.
+  `handle_sighup` closes over the context to pass to `reload_config()`, since
+  `signal.signal` handlers take a fixed `(signum, frame)` signature.
 
 ---
 
@@ -805,7 +845,8 @@ banners, the startup log line, the `/tmp/{PROGNAME}.pid` fallback path, and
 | `adns/composite.py` | composite ML-DSA keys (§12): `PARAMS`, `COMPOSITE_ALGS`, `CompositePrivateKey` (generate, `.private` text, sign), `CompositePublicKey`, `composite_verify`; leaf, imports nothing internal, imports `mldsa` lazily |
 | `adns/crypto.py` | `sign_rrset` + signature cache, `HAND_SIGNED_ALGS` + `hand_rrsig_rdata`/`hand_sign_function`/`rrsig_signing_data` (hand-built RRSIGs for 18/238/239, §11.3), `load_private_key` (PEM or `.private`, dispatched on content), `check_key_matches_dnskey`, `key_basename` |
 | `adns/response.py` | `DNSquery`, `DNSresponse` + the 4 mixins (§10.3) |
-| `adns/config.py` | `Preferences`, `ServerContext`, YAML/zone/CLI-arg functions |
+| `adns/config.py` | `Preferences`, `ServerContext`, `load_config` (the shared non-exiting loader; `LoadResult`, `ZoneLoadError`, `STARTUP_ONLY_PREFS`), `parse_command_line` |
+| `adns/check.py` | `adns-server -t`: `run_check` (privilege drop, per-zone report, exit status) |
 | `adns/server.py` | sockets, event loop, worker pool, daemon/privdrop/pidfile, signals |
 | `adns/__main__.py` | `main()` glue |
 | `adns/signer.py` | offline signer (§8) |
@@ -822,7 +863,7 @@ and 239) and private-key loading and checking; the composite key itself lives in
 
 Import layering (acyclic, low to high): `log`, `constants`, `composite` →
 `crypto` → `zone` → `response` (which also imports `crypto`) → `config` →
-`server` → `__main__`. `composite` imports nothing internal, and `crypto` only
+`server` → `check` → `__main__`. `composite` imports nothing internal, and `crypto` only
 `composite`; `zone` imports `crypto` for `check_key_matches_dnskey`.
 `adns/signer.py` depends on `zone`, `crypto`, and `constants`;
 `adns/keygen.py` on `composite` and `crypto`. `adns/deleg.py`

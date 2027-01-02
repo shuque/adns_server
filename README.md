@@ -134,7 +134,7 @@ pip3 install git+https://github.com/shuque/adns_server.git
 ```
 
 To install a specific released version, append the tag, e.g.
-`...adns_server.git@v0.18.0`.
+`...adns_server.git@v0.19.0`.
 
 For development, install in editable mode from a local checkout so that the
 console scripts (`adns-server`, `signzone`, `adnskeygen`, `deleg-rdata`) point
@@ -152,26 +152,27 @@ adns.keygen`, `python3 -m adns.deleg_rdata`.
 
 ```
 $ adns-server -h
-usage: adns-server [-h] [--version] [-c FILE] [-w DIR] [-d] [-p N]
-                   [-s ADDR] [-u USER] [-g GROUP] [-4 | -6] [-f] [-e N]
+usage: adns-server [-h] [--version] [-c FILE] [-w DIR] [-d] [-p N] [-s ADDR]
+                   [-u USER] [-g GROUP] [-4 | -6] [-f] [-t] [-e N]
 
 adns-server version X.Y.Z - An authoritative DNS server
 
 options:
-  -h, --help  show this help message and exit
-  --version   show program's version number and exit
-  -c FILE     Configuration file (default: adnsconfig.yaml)
-  -w DIR      Working directory (overrides config workdir)
-  -d          Turn on debugging
-  -p N        Listen on port N (default: 53)
-  -s ADDR     Bind to server address (default: wildcard)
-  -u USER     Drop privileges to UID of specified user (if started as root)
-  -g GROUP    Drop privileges to GID of specified group (if started as root)
-  -4          Use IPv4 only
-  -6          Use IPv6 only
-  -f          Remain attached to foreground
-  -e N        Max EDNS bufsize in octets for responses we send out (-e 0
-              disables EDNS support)
+  -h, --help   show this help message and exit
+  --version    show program's version number and exit
+  -c FILE      Configuration file (default: adnsconfig.yaml)
+  -w DIR       Working directory (overrides config workdir)
+  -d           Turn on debugging
+  -p N         Listen on port N (default: 53)
+  -s ADDR      Bind to server address (default: wildcard)
+  -u USER      Drop privileges to UID of specified user (if started as root)
+  -g GROUP     Drop privileges to GID of specified group (if started as root)
+  -4           Use IPv4 only
+  -6           Use IPv6 only
+  -f           Remain attached to foreground
+  -t, --check  Check the config and zone files load, then exit (0 = ok)
+  -e N         Max EDNS bufsize in octets for responses we send out (-e 0
+               disables EDNS support)
 
 Note: a configuration file that minimally specifies the zones to load must be present.
 ```
@@ -207,11 +208,59 @@ zones:
     private_key: "/path/to/privatekey.pem"    # or a .private file (238/239)
 ```
 
+### Checking a configuration
+
+`adns-server -t` (`--check`) loads the config file and every zone, with the
+same code the server uses, then exits without binding sockets, daemonizing or
+touching a running server. It reports each zone's result and every error found
+(not just the first), and exits 0 if everything loaded and 1 otherwise:
+
+```
+$ adns-server -t -c /usr/local/etc/adns/adnsconfig.yaml
+Reading config from: /usr/local/etc/adns/adnsconfig.yaml
+checking as user named, group named
+ok     example.com.  serial 2027010101  online, alg 13, tag 34063
+ok     example.net.  serial 2027010101  pre-signed
+ERROR  example.org.  private key /usr/local/etc/adns/zones/example.org.pem: [Errno 13] Permission denied
+warning: zone example.com: unrecognized option 'compact_denail'
+1 of 3 zones failed
+```
+
+Each zone is shown as `online, alg N, tag T` (online signing), `pre-signed`,
+or `unsigned`. An unrecognized key in a zone entry is only a warning.
+
+Run as root, `-t` checks as the configured `user`/`group` (or `-u`/`-g`), the
+identity a reload runs as. Run as another user, it checks as that user and
+says so. Startup loads the config, zones and keys as root, before dropping
+privileges, so a key the server user can't read loads at startup and fails
+only on the first reload. Run `-t` as root before reloading, especially after
+adding keys.
+
+### Reloading
+
+SIGHUP re-reads the config file and all zones. The reload is all-or-nothing:
+the new configuration replaces the old one only if the whole config and every
+zone loaded. Otherwise each error is logged, followed by `control: reload
+failed; still serving the previous configuration`, and the server keeps
+serving the old data. Startup, by contrast, still exits with status 1 after
+printing every error.
+
+On a successful reload, zones removed from the config stop being served, the
+online signature cache is cleared, and the zone count is logged. Settings that
+only take effect at startup (`port`, `server` address, address family, `user`,
+`group`, `pidfile`, `workdir`, `max_workers`, `daemon`) keep their startup
+values; a new value applies after a restart. Options given on the command line
+(e.g. `-e`) keep overriding the config file after a reload. A SIGHUP that
+arrives while a reload is running is logged and ignored. Use a config file path
+that stays valid after startup: `-c` is made absolute at startup, and zone and
+key paths resolve against `workdir`, as at startup.
+
 ### Running under systemd
 
 A sample systemd unit, `contrib/systemd/adns-server.service`, runs the server
 as an unprivileged user with only the capability to bind port 53, supports
-`systemctl start`/`stop`/`restart`/`reload`, and restarts it on failure. See
+`systemctl start`/`stop`/`restart`/`reload`, and restarts it on failure. It
+runs `adns-server -t` before starting and before each reload. See
 [contrib/systemd/README.md](contrib/systemd/README.md) for installation.
 
 ### Key Generation for DNSSEC Signing
@@ -300,7 +349,7 @@ is refused rather than written through. `DIR` must already exist:
 any key is generated) rather than a new directory holding the key. Create it
 with the permissions your deployment needs, e.g. 0700, or 0750 with the
 server's group if the server re-reads keys after dropping privileges (a SIGHUP
-reload does). Existing files are never overwritten: if the `.dnskey` or `.ds`
+reload does; `adns-server -t` run as root confirms it can). Existing files are never overwritten: if the `.dnskey` or `.ds`
 file, or a private key under any of the four suffixes (`.pem`,
 `.prepublish.pem`, `.private`, `.prepublish.private`, whatever the key's
 algorithm), already exists for the key's basename (e.g. a keytag collision with

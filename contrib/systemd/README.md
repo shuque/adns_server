@@ -61,7 +61,7 @@ The paths below match the unit file. If you use other paths, edit
 | `systemctl start adns-server` | start the server |
 | `systemctl stop adns-server` | stop it (SIGTERM) |
 | `systemctl restart adns-server` | stop and start |
-| `systemctl reload adns-server` | re-read the config and zone files (SIGHUP) without a restart |
+| `systemctl reload adns-server` | check the config (`adns-server -t`), then re-read the config and zone files (SIGHUP) without a restart |
 | `systemctl status adns-server` | show state and recent log lines |
 | `journalctl -u adns-server` | the server's log |
 
@@ -76,6 +76,15 @@ If the server exits with an error, systemd restarts it after 5 seconds. After
 state; fix the cause, then `systemctl reset-failed adns-server` and start it
 again.
 
-A zone or config error found during a reload makes the server exit, so check
-zone edits before reloading. The restart that follows fails the same way until
-the error is fixed.
+The unit runs `adns-server -t` before starting (`ExecStartPre=`) and before
+each reload (the first `ExecReload=` line). If a zone or config error is
+found, `systemctl start` fails, or `systemctl reload` fails without sending
+SIGHUP; the errors are in `journalctl -u adns-server`. The running server is not affected by a failed
+reload check. A reload that fails after the check (e.g. a file changed in
+between) is logged and the server keeps serving the previous configuration;
+it does not exit.
+
+Since the unit already runs as the `adns` user, `-t` checks as that user, the
+same identity the server reloads as. To check by hand before editing in
+place, run `adns-server -t -c /usr/local/etc/adns/adnsconfig.yaml` as the
+`adns` user, e.g. with `sudo -u adns`.
