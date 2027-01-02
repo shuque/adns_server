@@ -92,8 +92,8 @@ def make_arg_parser():
 
     # Options that override a config-file setting are given no argparse
     # default (they stay None when unsupplied) so the class-level Preferences
-    # defaults and any config-file values survive; process_args() copies an
-    # option onto Preferences only when it was actually given. Precedence is
+    # defaults and any config-file values survive; parse_command_line() records
+    # an option in cli_overrides only when it was actually given. Precedence is
     # therefore: command line > config file > Preferences defaults.
     parser.add_argument("--version", action="version",
                         version=f"{PROGNAME} {__version__}")
@@ -120,6 +120,9 @@ def make_arg_parser():
                           const="IPv6", help="Use IPv6 only")
     parser.add_argument("-f", dest="foreground", action="store_true",
                         default=None, help="Remain attached to foreground")
+    parser.add_argument("-t", "--check", dest="check", action="store_true",
+                        help="Check the config and zone files load, then "
+                             "exit (0 = ok)")
     parser.add_argument("-e", dest="edns_udp_max", type=int, metavar="N",
                         help="Max EDNS bufsize in octets for responses we "
                              "send out (-e 0 disables EDNS support)")
@@ -390,36 +393,34 @@ def set_server_af(prefs, address):
         raise ValueError(f"{address} isn't a valid address")
 
 
-def process_args(prefs, zonedict, arguments):
-    """Process all command line arguments (command line overrides config)."""
+def parse_command_line(arguments: list[str]) -> tuple[Preferences, argparse.Namespace]:
+    """
+    Parse the command line into a template Preferences (no file I/O).
+    cli_overrides holds only the options actually given, so they can be
+    re-applied over the config file on every load (command line > config).
+    """
 
     args = make_arg_parser().parse_args(arguments)
-
-    # Config file and working directory must be settled before init_config(),
-    # which reads the config and resolves relative zone/key paths against
-    # workdir. workdir_cli records a -w so it keeps winning on SIGHUP re-reads.
-    if args.config is not None:
-        prefs.config = args.config
-    if args.workdir is not None:
-        prefs.workdir_cli = args.workdir
-        prefs.workdir = args.workdir
-    print(f"Reading config from: {prefs.config}")
-    init_config(prefs, zonedict)
-
+    template = Preferences(config=os.path.abspath(args.config or CONFIG_DEFAULT),
+                           workdir_cli=args.workdir)
+    over = template.cli_overrides
     if args.debug:
-        prefs.debug = True
+        over["debug"] = True
     if args.port is not None:
-        prefs.port = args.port
+        over["port"] = args.port
     if args.server is not None:
-        prefs.server = args.server
-        set_server_af(prefs, args.server)
+        over["server"] = args.server
+        probe = Preferences()
+        set_server_af(probe, args.server)
+        over["server_af"] = probe.server_af
     if args.username is not None:
-        prefs.username = args.username
+        over["username"] = args.username
     if args.groupname is not None:
-        prefs.groupname = args.groupname
+        over["groupname"] = args.groupname
     if args.server_af is not None:      # -4/-6 override any -s-derived family
-        prefs.server_af = args.server_af
+        over["server_af"] = args.server_af
     if args.foreground:
-        prefs.daemon = False
+        over["daemon"] = False
     if args.edns_udp_max is not None:
-        prefs.edns_udp_max = args.edns_udp_max
+        over["edns_udp_max"] = args.edns_udp_max
+    return template, args
