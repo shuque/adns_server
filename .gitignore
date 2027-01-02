@@ -11,6 +11,7 @@ adns_server.egg-info/
 build/
 scratch/
 docs/superpowers/
+.superpowers/
 MLDSA.md
 tests/*
 !tests/pytest/
