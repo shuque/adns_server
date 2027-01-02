@@ -53,7 +53,7 @@ def _announce_identity(template: Preferences) -> bool:
     who = f"user {user or '-'}, group {group or '-'}"
     try:
         drop_privs(user, group)
-    except (KeyError, OSError) as exc_info:
+    except (KeyError, OSError, TypeError) as exc_info:
         print(f"ERROR  cannot check as {who}: {exc_info}")
         return False
     print(f"checking as {who}")
@@ -66,20 +66,20 @@ def run_check(template: Preferences) -> int:
     if not _announce_identity(template):
         return 1
     result = load_config(template)
-    zone_errors = {f"load zone {r.name} failed: {r.detail}"
-                   for r in result.results if not r.ok}
     for res in result.results:
         label = "ok    " if res.ok else "ERROR "
         print(f"{label} {res.name}  {res.detail}")
-    for line in result.errors:
-        if line not in zone_errors:
-            print(f"ERROR  {line}")
+    for line in result.config_errors:
+        print(f"ERROR  {line}")
     for warning in result.warnings:
         print(f"warning: {warning}")
     total = len(result.results)
     failed = sum(1 for r in result.results if not r.ok)
-    if failed:
-        print(f"{failed} of {total} zones failed")
-    else:
+    if result.ok:
         print(f"all {total} zones loaded")
+    elif result.config_errors:
+        print(f"{len(result.config_errors)} config error(s); "
+              f"{failed} of {total} zones failed")
+    else:
+        print(f"{failed} of {total} zones failed")
     return 0 if result.ok else 1

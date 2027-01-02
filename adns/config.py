@@ -142,6 +142,9 @@ KNOWN_ZONE_KEYS = frozenset({
     "name", "file", "dnssec", "dynamic_signing", "private_key",
     "compact_denial", "udp_truncate_all", "require_server_cookie"})
 
+# config-file options whose value must be a string
+STRING_OPTIONS = frozenset({"user", "group", "pidfile"})
+
 # config-file option -> Preferences field (workdir is handled separately)
 CONFIG_OPTION_FIELDS = {
     "port": "port",
@@ -176,6 +179,12 @@ class LoadResult:
     results: list[ZoneResult]
     errors: list[str]
     warnings: list[str]
+    config_errors: list[str] = field(default_factory=list)  # not tied to a zone
+
+    def add_config_error(self, line: str) -> None:
+        """Record an error that is not about one zone (also in errors)."""
+        self.errors.append(line)
+        self.config_errors.append(line)
 
     @property
     def ok(self) -> bool:
@@ -183,38 +192,47 @@ class LoadResult:
         return not self.errors
 
 
-def _apply_config_section(prefs, section, errors):
+def _apply_config_section(prefs, section, res):
     """Apply the 'config:' section to prefs; returns the configured workdir."""
 
     workdir = None
     for key, val in section.items():
         if key == 'workdir':
-            workdir = val
+            if not isinstance(val, str):
+                res.add_config_error(
+                    f"bad value for config option {key}: must be a string")
+            else:
+                workdir = val
         elif key in CONFIG_OPTION_FIELDS:
             try:
+                if key in STRING_OPTIONS and not isinstance(val, str):
+                    raise TypeError("must be a string")
                 if key == 'nsid':
                     val = val.encode()
                 setattr(prefs, CONFIG_OPTION_FIELDS[key], val)
             except (AttributeError, TypeError) as exc_info:
-                errors.append(f"bad value for config option {key}: {exc_info}")
+                res.add_config_error(
+                    f"bad value for config option {key}: {exc_info}")
         else:
-            errors.append(f"unrecognized config option: {key}")
+            res.add_config_error(f"unrecognized config option: {key}")
     return workdir
 
 
-def _read_config(path, errors):
+def _read_config(path, res):
     """Read the YAML config file; returns a mapping, or None (error added)."""
 
     try:
         with open(path, 'r', encoding="utf-8") as configfile:
             ydoc = yaml.safe_load(configfile)
     except (OSError, yaml.YAMLError, UnicodeDecodeError) as exc_info:
-        errors.append(f"config file {path}: {exc_info}")
+        res.add_config_error(
+            f"config file {path}: {' '.join(str(exc_info).split())}")
         return None
     if ydoc is None:
         ydoc = {}
     if not isinstance(ydoc, dict):
-        errors.append(f"config file {path}: top level is not a mapping")
+        res.add_config_error(
+            f"config file {path}: top level is not a mapping")
         return None
     return ydoc
 
@@ -223,11 +241,12 @@ def _load_zone_entry(prefs, entry, index, res):
     """Load one zone entry into res (a LoadResult); never raises."""
 
     if not isinstance(entry, dict):
-        res.errors.append(f"zone entry {index} is not a mapping")
+        res.add_config_error(f"zone entry {index} is not a mapping")
         return
     rawname = entry.get('name')
     if not isinstance(rawname, str) or not rawname:
-        res.errors.append(f"zone entry {index}: missing or invalid 'name'")
+        res.add_config_error(
+            f"zone entry {index}: missing or invalid 'name'")
         return
     try:
         zonename = dns.name.from_text(rawname)
@@ -270,7 +289,7 @@ def load_config(template: Preferences, keep_startup: bool = False) -> LoadResult
                         workdir_cli=template.workdir_cli,
                         cli_overrides=dict(template.cli_overrides))
     res = LoadResult(prefs, ZoneDict(), [], [], [])
-    ydoc = _read_config(template.config, res.errors)
+    ydoc = _read_config(template.config, res)
     if ydoc is None:
         res.zonedict.set_zonelist()
         return res
@@ -279,15 +298,18 @@ def load_config(template: Preferences, keep_startup: bool = False) -> LoadResult
     config_workdir = None
     if section is not None:
         if isinstance(section, dict):
-            config_workdir = _apply_config_section(prefs, section, res.errors)
+            config_workdir = _apply_config_section(prefs, section, res)
         else:
-            res.errors.append("'config' is not a mapping")
+            res.add_config_error("'config' is not a mapping")
     prefs.workdir = prefs.workdir_cli or config_workdir or None
     for field_name, val in prefs.cli_overrides.items():
         setattr(prefs, field_name, val)
     if keep_startup:
         for field_name in STARTUP_ONLY_PREFS:
             setattr(prefs, field_name, getattr(template, field_name))
+    elif prefs.workdir:
+        # A daemonized server chdirs to workdir; keep the path valid after.
+        prefs.workdir = os.path.abspath(prefs.workdir)
 
     zones = ydoc.get('zones')
     if zones is None:
@@ -296,10 +318,10 @@ def load_config(template: Preferences, keep_startup: bool = False) -> LoadResult
         for index, entry in enumerate(zones, start=1):
             _load_zone_entry(prefs, entry, index, res)
     else:
-        res.errors.append("'zones' is not a list")
+        res.add_config_error("'zones' is not a list")
     res.zonedict.set_zonelist()
     if not res.zonedict.data and not res.errors:
-        res.errors.append("no zones defined.")
+        res.add_config_error("no zones defined.")
     return res
 
 

@@ -192,3 +192,31 @@ def test_live_sighup_with_broken_zone_keeps_serving(tmp_path):
                 proc.kill()
                 proc.wait()
     assert "reload failed" in logpath.read_text()
+
+
+def test_unexpected_exception_in_reload_keeps_serving(tmp_path, capsys,
+                                                      monkeypatch):
+    cfg = _write(tmp_path / "adns.yaml", "zones:\n" + UNSIGNED_ENTRY)
+    ctx = _ctx(cfg)
+    old_zd, old_prefs = ctx.zonedict, ctx.prefs
+
+    def boom(*_a, **_k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(adns.server, "load_config", boom)
+    assert reload_config(ctx) is False
+    assert ctx.zonedict is old_zd and ctx.prefs is old_prefs
+    out = capsys.readouterr().out
+    assert "error: reload failed: RuntimeError: boom" in out
+    assert "still serving the previous configuration" in out
+    assert reload_config.__globals__["_RELOAD_LOCK"].acquire(blocking=False)
+    reload_config.__globals__["_RELOAD_LOCK"].release()
+
+
+def test_reload_warnings_are_logged_and_do_not_block(tmp_path, capsys):
+    cfg = _write(tmp_path / "adns.yaml", "zones:\n" + UNSIGNED_ENTRY)
+    ctx = _ctx(cfg)
+    _write(tmp_path / "adns.yaml",
+           "zones:\n" + UNSIGNED_ENTRY + "    compact_denail: true\n")
+    assert reload_config(ctx) is True
+    assert "warning: " in capsys.readouterr().out

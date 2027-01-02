@@ -135,3 +135,44 @@ def test_make_single_zone_raises_zone_load_error(tmp_path):
     with pytest.raises(ZoneLoadError):
         make_single_zone(Preferences(), dns.name.from_text("nope.test."),
                          {"file": str(tmp_path / "absent")})
+
+
+def test_non_string_user_group_pidfile_workdir_rejected(tmp_path):
+    for key in ("user", "group", "pidfile", "workdir"):
+        cfg = _write(tmp_path, f"config:\n  {key}: 1000\nzones:\n" +
+                     UNSIGNED_ENTRY)
+        res = load_config(Preferences(config=cfg))
+        assert not res.ok
+        assert any(f"bad value for config option {key}" in e
+                   for e in res.errors), key
+        assert res.config_errors == res.errors
+
+
+def test_bad_nsid_value_rejected(tmp_path):
+    cfg = _write(tmp_path, "config:\n  nsid: 42\nzones:\n" + UNSIGNED_ENTRY)
+    res = load_config(Preferences(config=cfg))
+    assert any("bad value for config option nsid" in e for e in res.errors)
+
+
+def test_config_errors_subset_of_errors(tmp_path):
+    cfg = _write(tmp_path, "config:\n  bogus: 1\nzones:\n" + UNSIGNED_ENTRY +
+                 "  - name: nofile.test\n    file: does/not/exist\n")
+    res = load_config(Preferences(config=cfg))
+    assert res.config_errors == ["unrecognized config option: bogus"]
+    assert len(res.errors) == 2
+
+
+def test_relative_workdir_is_made_absolute(tmp_path, monkeypatch):
+    (tmp_path / "wd").mkdir()
+    cfg = _write(tmp_path, "config:\n  workdir: wd\nzones:\n" + UNSIGNED_ENTRY)
+    monkeypatch.chdir(tmp_path)
+    res = load_config(Preferences(config=cfg))
+    assert res.prefs.workdir == str(tmp_path / "wd")
+    res = load_config(Preferences(config=cfg, workdir_cli="wd"))
+    assert res.prefs.workdir == str(tmp_path / "wd")
+
+
+def test_multiline_yaml_error_is_one_line(tmp_path):
+    cfg = _write(tmp_path, "zones: [unclosed\n  - : :\n")
+    res = load_config(Preferences(config=cfg))
+    assert len(res.errors) == 1 and "\n" not in res.errors[0]

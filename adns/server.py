@@ -45,8 +45,10 @@ _RELOAD_LOCK = threading.Lock()
 
 
 def _swap_in_new_config(ctx):
-    """Load the config and, if it is clean, swap it into ctx (see
-    reload_config). Returns True if the new configuration is now live."""
+    """
+    Load the config and, if it is clean, swap it into ctx (see
+    reload_config). Returns True if the new configuration is now live.
+    """
 
     result = load_config(ctx.prefs, keep_startup=True)
     for line in result.warnings:
@@ -67,13 +69,15 @@ def _swap_in_new_config(ctx):
 
 
 def reload_config(ctx):
-    """Re-read the config and zones; swap them in only if nothing failed.
+    """
+    Re-read the config and zones; swap them in only if nothing failed.
 
     Returns True if the new configuration is now live. On any load error the
     errors are logged and ctx, including the signature cache, is untouched.
     The lock is taken non-blocking: a signal handler runs on the main thread,
     so a second SIGHUP arriving mid-reload would deadlock on a blocking
-    acquire."""
+    acquire.
+    """
 
     # pylint: disable-next=consider-using-with
     if not _RELOAD_LOCK.acquire(blocking=False):
@@ -81,19 +85,28 @@ def reload_config(ctx):
         return False
     try:
         return _swap_in_new_config(ctx)
+    except Exception as exc_info:       # pylint: disable=broad-exception-caught
+        # A reload must never take the server down.
+        log_message(f'error: reload failed: {type(exc_info).__name__}: '
+                    f'{exc_info}')
+        log_message('control: reload failed; still serving the '
+                    'previous configuration')
+        return False
     finally:
         _RELOAD_LOCK.release()
 
 
 def install_signal_handlers(ctx):
-    """Install handlers for HUP and TERM signals.
+    """
+    Install handlers for HUP and TERM signals.
 
     signal.signal() invokes handlers with a fixed (signum, frame) signature, so
     there is no parameter slot to pass ctx in. handle_sighup therefore closes
     over ctx from this enclosing scope and hands it to reload_config(), which
     replaces ctx.prefs/ctx.zonedict only if the whole new configuration
     loads. SIGTERM needs no such state, so it stays a plain module-level
-    function."""
+    function.
+    """
 
     def handle_sighup(signum, frame):
         _, _ = signum, frame

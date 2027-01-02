@@ -173,3 +173,47 @@ def test_run_check_not_root_says_so(monkeypatch, capsys, tmp_path):
 def test_read_run_user_unreadable_config(tmp_path):
     tmpl = Preferences(config=str(tmp_path / "missing.yaml"))
     assert adns.check.read_run_user(tmpl) == (None, None)
+
+
+def test_check_config_error_summary_is_not_all_loaded(tmp_path):
+    cfg = tmp_path / "badopt.yaml"
+    cfg.write_text("config:\n  bogus_option: 1\n"
+                   "zones:\n"
+                   '  - name: "unsigned.test"\n'
+                   '    file: "unsigned.test/zonefile"\n')
+    proc = run([sys.executable, "-m", "adns", "-t", "-c", str(cfg)])
+    assert proc.returncode == 1
+    assert "1 config error(s)" in proc.stdout
+    assert "all " not in proc.stdout
+    assert "unrecognized config option: bogus_option" in proc.stdout
+
+
+def test_check_unparsable_yaml_has_no_all_loaded(tmp_path):
+    cfg = tmp_path / "junk.yaml"
+    cfg.write_text("zones: [unclosed\n  - : :\n")
+    proc = run([sys.executable, "-m", "adns", "-t", "-c", str(cfg)])
+    assert proc.returncode == 1
+    assert "loaded" not in proc.stdout
+    assert "config error(s)" in proc.stdout
+    assert "Traceback" not in proc.stdout + proc.stderr
+
+
+def test_check_non_string_user_is_an_error_not_a_traceback(tmp_path):
+    cfg = _good_config(tmp_path, "  user: 1000\n")
+    proc = run([sys.executable, "-m", "adns", "-t", "-c", str(cfg)])
+    assert proc.returncode == 1
+    assert "user" in proc.stdout
+    assert "Traceback" not in proc.stdout + proc.stderr
+
+
+def test_run_check_drop_privs_type_error_is_an_error(monkeypatch, capsys,
+                                                     tmp_path):
+    cfg = _good_config(tmp_path, "  user: named\n")
+    monkeypatch.setattr(adns.check.os, "geteuid", lambda: 0)
+
+    def boom(_u, _g):
+        raise TypeError("bad type")
+
+    monkeypatch.setattr(adns.check, "drop_privs", boom)
+    assert adns.check.run_check(Preferences(config=str(cfg))) == 1
+    assert "ERROR  cannot check as" in capsys.readouterr().out
