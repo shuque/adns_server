@@ -237,7 +237,11 @@ reload logs them and keeps the old configuration (§3.3).
 Relative zone/key paths are resolved against the working directory; a `-w` on
 the command line wins over the config `workdir`, across reloads too
 (`workdir_cli`). The `-c` path is made absolute at startup, since `daemon()`
-changes directory.
+changes directory. dnspython resolves `$INCLUDE` paths relative to the
+process's current directory, and a daemonized server changes to its workdir
+(made absolute at startup) while startup and `-t` load from the directory they
+were started in: use absolute `$INCLUDE` paths (or run `-t` from the workdir)
+so that `-t`, startup and a reload all see the same files.
 
 ### 3.3 Reload and Termination
 
@@ -245,11 +249,14 @@ SIGHUP calls `reload_config()`, which is all-or-nothing. It builds a complete
 new configuration with `load_config()` (as the dropped-privilege user, like
 any reload), and only if there were no errors does it replace `ctx.prefs` and
 `ctx.zonedict` (plain reference assignments, so in-flight queries finish on the
-old objects) and clear the online signature cache. Zones removed from the
+old zone data) and clear the online signature cache. Zones removed from the
 config therefore stop being served. On any error, each is logged with
 `log_message` (so it reaches syslog in daemon mode), followed by "reload
 failed; still serving the previous configuration", and nothing changes,
-including the cache. Warnings are logged either way.
+including the cache. An unexpected exception during a reload is caught and
+treated the same way. Warnings are logged either way. A query reads `zonedict`
+once but `prefs` several times, so only the zone data is guaranteed consistent
+within one query across a reload.
 
 Precedence is preserved on reload: the command-line overrides in
 `cli_overrides` are re-applied over the new config. Settings that only take
@@ -863,8 +870,8 @@ and 239) and private-key loading and checking; the composite key itself lives in
 
 Import layering (acyclic, low to high): `log`, `constants`, `composite` →
 `crypto` → `zone` → `response` (which also imports `crypto`) → `config` →
-`server` → `check` → `__main__`. `composite` imports nothing internal, and `crypto` only
-`composite`; `zone` imports `crypto` for `check_key_matches_dnskey`.
+`server` → `check` → `__main__`. `composite` imports nothing internal, and
+`crypto` only `composite`; `zone` imports `crypto` for `check_key_matches_dnskey`.
 `adns/signer.py` depends on `zone`, `crypto`, and `constants`;
 `adns/keygen.py` on `composite` and `crypto`. `adns/deleg.py`
 depends on `constants` only, and `adns/deleg_rdata.py` on `adns/deleg.py` and

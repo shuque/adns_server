@@ -79,8 +79,8 @@ again.
 The unit runs `adns-server -t` before starting (`ExecStartPre=`) and before
 each reload (the first `ExecReload=` line). If a zone or config error is
 found, `systemctl start` fails, or `systemctl reload` fails without sending
-SIGHUP; the errors are in `journalctl -u adns-server`. The running server is not affected by a failed
-reload check. A reload that fails after the check (e.g. a file changed in
+SIGHUP; the errors are in `journalctl -u adns-server`. The running server is
+not affected by a failed reload check. A reload that fails after the check (e.g. a file changed in
 between) is logged and the server keeps serving the previous configuration;
 it does not exit.
 

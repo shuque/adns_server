@@ -222,7 +222,7 @@ checking as user named, group named
 ok     example.com.  serial 2027010101  online, alg 13, tag 34063
 ok     example.net.  serial 2027010101  pre-signed
 ERROR  example.org.  private key /usr/local/etc/adns/zones/example.org.pem: [Errno 13] Permission denied
-warning: zone example.com: unrecognized option 'compact_denail'
+warning: zone example.com.: unrecognized option 'compact_denail'
 1 of 3 zones failed
 ```
 
@@ -235,6 +235,12 @@ says so. Startup loads the config, zones and keys as root, before dropping
 privileges, so a key the server user can't read loads at startup and fails
 only on the first reload. Run `-t` as root before reloading, especially after
 adding keys.
+
+A relative `workdir` is made absolute at startup. dnspython resolves a zone
+file's `$INCLUDE` paths against the process's current directory, and a
+daemonized server changes to its `workdir`, whereas startup and `-t` load from
+the directory they were started in. Use absolute `$INCLUDE` paths (or run `-t`
+from the `workdir`) so that `-t`, startup and a reload all see the same files.
 
 ### Reloading
 
@@ -349,8 +355,8 @@ is refused rather than written through. `DIR` must already exist:
 any key is generated) rather than a new directory holding the key. Create it
 with the permissions your deployment needs, e.g. 0700, or 0750 with the
 server's group if the server re-reads keys after dropping privileges (a SIGHUP
-reload does; `adns-server -t` run as root confirms it can). Existing files are never overwritten: if the `.dnskey` or `.ds`
-file, or a private key under any of the four suffixes (`.pem`,
+reload does; `adns-server -t` run as root confirms it can). Existing files are
+never overwritten: if the `.dnskey` or `.ds` file, or a private key under any of the four suffixes (`.pem`,
 `.prepublish.pem`, `.private`, `.prepublish.private`, whatever the key's
 algorithm), already exists for the key's basename (e.g. a keytag collision with
 an existing key), `adnskeygen` exits with an error and writes nothing.
